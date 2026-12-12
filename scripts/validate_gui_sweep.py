@@ -1,9 +1,13 @@
 """Run the same minute fixture via the GUI service, then vary each cost separately."""
 
+import argparse
 import asyncio
 import math
+import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from uuid import uuid4
 from zipfile import ZipFile
 from zoneinfo import ZoneInfo
@@ -86,7 +90,40 @@ def check_reload(root: Path) -> None:
             raise ValueError(f"Cost variation had no measurable effect: {metric}")
 
 
-async def main() -> None:
+def check_views(root: Path) -> None:
+    """Mount the three NiceGUI views on a copy and inspect the outgoing chart requests."""
+    from nicegui import Client, ui
+
+    from backtester.gui.pages.compare_page import render_compare_page
+    from backtester.gui.pages.design_page import render_design_page
+    from backtester.gui.pages.results_page import render_results_page
+    from backtester.gui.services.config_service import ConfigService
+
+    with TemporaryDirectory() as temp:
+        source = sqlite3.connect((root.resolve() / "gui_state.db").as_uri() + "?mode=ro", uri=True)
+        target = sqlite3.connect(Path(temp) / "gui_state.db")
+        try:
+            source.backup(target)
+        finally:
+            source.close()
+            target.close()
+        state = init_app_state(Path(temp))
+        state.set_current_config(reference_config("pair"))
+        service = BacktestService(state)
+        with Client.auto_index_client as client, patch.object(ui, "run_javascript") as javascript:
+            render_design_page(state, ConfigService(state), service)
+            render_compare_page(service)
+            render_results_page(state, service)
+            labels = [e.text for e in client.elements.values() if isinstance(e, ui.label)]
+            for label in ("Scenario Workbench", "0 ranked of 5 runs", "Quality restricted", "setups taken"):
+                if not any(label in text for text in labels):
+                    raise ValueError(f"Missing view content: {label}")
+            if not any(".render(" in call.args[0] for call in javascript.call_args_list):
+                raise ValueError("No chart rendering requested")
+            print("NiceGUI views mounted on database copy. Browser JavaScript was not executed.")
+
+
+async def main() -> Path:
     root = OUTPUT / "gui" / uuid4().hex
     print(root, flush=True)
     service = BacktestService(init_app_state(root))
@@ -98,7 +135,17 @@ async def main() -> None:
         variants.extend(expand_sweep(SweepConfig(base_config="inline", run_prefix=field, grid=grid), config))
     await wait_for_job(service, service.start_sweep(variants, "reference"))
     check_reload(root)
+    return root
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reload", type=Path, help="Check an existing reference group without starting LEAN")
+    existing = parser.parse_args().reload
+    if existing is None:
+        existing = asyncio.run(main())
+    else:
+        if not (existing / "gui_state.db").is_file():
+            raise SystemExit("Missing validation database")
+        check_reload(existing)
+    check_views(existing)

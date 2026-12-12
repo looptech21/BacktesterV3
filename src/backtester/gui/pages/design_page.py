@@ -85,6 +85,8 @@ def _recent_config_options(backtest_service: BacktestService) -> dict[str, str]:
     options: dict[str, str] = {}
     runs = backtest_service.list_runs(limit=300)
     for run in runs:
+        if not run.run_dir:
+            continue
         run_dir = Path(run.run_dir)
         config_path = run_dir / "run_config.json"
         if not config_path.exists():
@@ -287,6 +289,7 @@ def render_design_page(
         page_state.update(replacement)
         state.set_current_config(replacement["base_config"])
         source_mode_select.value = replacement["base_source_mode"]
+        _update_source_controls_visibility()
         name_template_input.value = payload["name_template"]
         name_template_input.update()
         _set_generated_batch(None)
@@ -468,7 +471,8 @@ def render_design_page(
                                 .props("dense options-dense use-chips clearable")
                             )
                             if spec.lock_only:
-                                selector.props("max-values=1")
+                                selector.disable()
+                                selector.tooltip("Fixed in the current reference. This field cannot be swept.")
 
                             with ui.column().classes("min-w-[280px]"):
                                 ui.label(f"Baseline: {format_value(base_value)}").classes("text-xs text-slate-500")
@@ -651,7 +655,7 @@ def render_design_page(
 
         try:
             named_expanded, grid_values, count, _errors = _build_named_scenarios()
-        except RuntimeError as exc:
+        except (ValueError, RuntimeError) as exc:
             ui.notify(str(exc), type="warning")
             return
 
@@ -686,7 +690,7 @@ def render_design_page(
 
         try:
             named_expanded, _grid_values, count, _errors = _build_named_scenarios()
-        except RuntimeError as exc:
+        except (ValueError, RuntimeError) as exc:
             ui.notify(str(exc), type="warning")
             return
 
@@ -706,7 +710,7 @@ def render_design_page(
             backtest_service.start_sweep(named_expanded, sweep_group_id)
             ui.notify(f"Sweep started: {count} runs", type="positive")
             _render_history()
-        except RuntimeError as exc:
+        except (ValueError, RuntimeError) as exc:
             ui.notify(str(exc), type="negative")
 
     def _update_source_controls_visibility() -> None:

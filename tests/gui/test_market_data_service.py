@@ -16,8 +16,38 @@ def _write_year(path, rows):
 
 def test_market_data_service_discovers_catalog_and_resolves_roots(tmp_path):
     base = tmp_path / "bars"
-    _write_year(base / "5m" / "symbol=AAPL" / "year=2024.parquet", [{"symbol": "AAPL", "ts_utc": "2024-01-02T14:30:00+00:00", "session_date": "2024-01-02", "is_rth": True, "is_premarket": False, "is_postmarket": False, "open": 1.0, "high": 1.1, "low": 0.9, "close": 1.0, "volume": 100.0}])
-    _write_year(base / "1d" / "symbol=AAPL" / "year=2024.parquet", [{"symbol": "AAPL", "session_date": "2024-01-02", "open": 1.0, "high": 1.1, "low": 0.9, "close": 1.0, "volume": 100.0}])
+    _write_year(
+        base / "5m" / "symbol=AAPL" / "year=2024.parquet",
+        [
+            {
+                "symbol": "AAPL",
+                "ts_utc": "2024-01-02T14:30:00+00:00",
+                "session_date": "2024-01-02",
+                "is_rth": True,
+                "is_premarket": False,
+                "is_postmarket": False,
+                "open": 1.0,
+                "high": 1.1,
+                "low": 0.9,
+                "close": 1.0,
+                "volume": 100.0,
+            }
+        ],
+    )
+    _write_year(
+        base / "1d" / "symbol=AAPL" / "year=2024.parquet",
+        [
+            {
+                "symbol": "AAPL",
+                "session_date": "2024-01-02",
+                "open": 1.0,
+                "high": 1.1,
+                "low": 0.9,
+                "close": 1.0,
+                "volume": 100.0,
+            }
+        ],
+    )
 
     service = MarketDataService(parquet_base=base)
     catalog = service.discover_catalog()
@@ -305,3 +335,29 @@ def test_market_data_service_ignores_split_adjustment_for_frozen_roots(tmp_path,
         end=datetime(2024, 1, 3, 0, 0, tzinfo=UTC),
     )
     assert len(bars) == 1
+
+
+def test_selected_minutes_without_extended_flags_on_short_day(tmp_path):
+    base = tmp_path / "bars"
+    path = base / "1m" / "symbol=QBTS" / "year=2025.parquet"
+    _write_year(
+        path,
+        [
+            {
+                "symbol": "QBTS",
+                "ts_utc": f"2025-07-03T{clock}:00Z",
+                "is_rth": regular,
+                "open": 10,
+                "high": 11,
+                "low": 9,
+                "close": 10,
+                "volume": 100,
+            }
+            for clock, regular in [("13:29", False), ("13:30", True), ("16:59", True), ("17:00", False)]
+        ],
+    )
+    service = MarketDataService(parquet_base=base)
+    start = datetime(2025, 7, 3, tzinfo=UTC)
+    end = datetime(2025, 7, 4, tzinfo=UTC)
+    for session, expected in [("full", 4), ("premarket", 1), ("rth", 2), ("postmarket", 1)]:
+        assert len(service.load_bars("QBTS", session, "1m", start, end)) == expected

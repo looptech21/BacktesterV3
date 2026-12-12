@@ -173,3 +173,40 @@ def test_march_eligibility_is_independent_of_july():
     )
     assert selected(hist)[0]
     assert selected(hist) == selected(pd.concat([hist, july], ignore_index=True))
+
+
+def test_reference_adapters_distinguish_valid_rejected_and_future_history():
+    from backtester.engine.strategies.common_breakout import CommonBreakoutAdapter
+    from backtester.engine.strategies.episodic_pivot import EpisodicPivotAdapter
+    from backtester.models import DailyScanContext
+
+    sessions = pd.bdate_range(end="2025-07-14", periods=80)
+    rows = []
+    for index, day in enumerate(sessions):
+        close = 10 if index < 20 else 16
+        width = 1 if index < 75 else 0.5
+        rows.append(
+            dict(
+                ticker="TEST",
+                trading_day=day.date(),
+                open=close,
+                high=close + width,
+                low=close - width,
+                close=close,
+                volume=1_000_000 if index < 70 else 500_000,
+            )
+        )
+    frame = pd.DataFrame(rows)
+    ctx = DailyScanContext(signal_day=date(2025, 7, 15), generated_at_utc=datetime(2025, 7, 14, 20, tzinfo=UTC))
+    for adapter in [CommonBreakoutAdapter(), EpisodicPivotAdapter()]:
+        (signal,) = adapter.compute_setups(frame, ctx)
+        assert signal.signal_ts_utc == ctx.generated_at_utc
+        assert signal.trading_day == ctx.signal_day
+        assert adapter.compute_setups(frame.tail(29), ctx) == []
+        future = frame.copy()
+        future.loc[79, "trading_day"] = ctx.signal_day
+        with pytest.raises(ValueError, match="future"):
+            adapter.compute_setups(future, ctx)
+    assert not CommonBreakoutAdapter().compute_setups(frame.assign(volume=1_000_000), ctx)
+    frame.loc[17, "close"] = 7
+    assert not EpisodicPivotAdapter().compute_setups(frame, ctx)

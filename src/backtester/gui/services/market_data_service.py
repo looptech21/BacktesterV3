@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from backtester.analysis.sessions import regular_close_minute
 from backtester.engine.split_adjustments import apply_backward_split_adjustments, load_split_events
 from backtester.gui.services.config_service import DATASET_PARQUET_BASE, TIMEFRAME_ORDER
 from backtester.paths import is_frozen_dataset_path
@@ -17,7 +18,6 @@ BAR_COLUMNS = ["ts", "open", "high", "low", "close", "volume"]
 INTRADAY_TIMEFRAMES = {"1m", "5m", "15m", "1h"}
 SESSIONS = ("full", "rth", "premarket", "postmarket")
 RTH_START_MINUTE = 9 * 60 + 30
-RTH_END_MINUTE = 16 * 60
 
 
 class MarketDataService:
@@ -72,13 +72,9 @@ class MarketDataService:
 
         if normalized_mode == "splits_backward":
             if is_frozen_dataset_path(self.parquet_base):
-                self._warn(
-                    "Split adjustment request ignored for frozen dataset root; bars are already split-adjusted."
-                )
+                self._warn("Split adjustment request ignored for frozen dataset root; bars are already split-adjusted.")
             else:
-                self._warn(
-                    "Split adjustment is enabled for chart loading; ensure this data root is not already split-adjusted."
-                )
+                self._warn("Check that this chart source has not already been split-adjusted.")
 
         self._split_mode = normalized_mode
         self._split_events_file = normalized_file
@@ -177,7 +173,10 @@ class MarketDataService:
             if not required.issubset(set(chunk.columns)):
                 continue
 
-            chunk = chunk.loc[:, ["ts", "open", "high", "low", "close", "volume", "is_rth", "is_premarket", "is_postmarket"] if is_intraday else ["ts", "open", "high", "low", "close", "volume"]]
+            # Raw reference extracts need only ts_utc and OHLCV. Preserve
+            # optional masks from the prepared feed and derive absent masks below.
+            flags = [key for key in ("is_rth", "is_premarket", "is_postmarket") if key in chunk]
+            chunk = chunk.loc[:, [*BAR_COLUMNS, *flags]].copy()
             for col in ("open", "high", "low", "close", "volume"):
                 chunk[col] = pd.to_numeric(chunk[col], errors="coerce")
             chunk = chunk.dropna(subset=["open", "high", "low", "close", "volume"])
@@ -328,8 +327,7 @@ def _to_ny_timestamp(value: object) -> pd.Timestamp | None:
 
 
 def _iter_years(start: pd.Timestamp, end: pd.Timestamp) -> Iterable[int]:
-    for year in range(start.year, end.year + 1):
-        yield year
+    yield from range(start.year, end.year + 1)
 
 
 def _normalize_intraday_ts(frame: pd.DataFrame) -> pd.Series | None:
@@ -345,7 +343,11 @@ def _normalize_intraday_ts(frame: pd.DataFrame) -> pd.Series | None:
 
 
 def _normalize_daily_ts(frame: pd.DataFrame) -> pd.Series | None:
-    col = "session_date" if "session_date" in frame.columns else ("trading_day_est" if "trading_day_est" in frame.columns else None)
+    col = (
+        "session_date"
+        if "session_date" in frame.columns
+        else ("trading_day_est" if "trading_day_est" in frame.columns else None)
+    )
     if col is None:
         return None
     days = pd.to_datetime(frame[col], errors="coerce")
@@ -369,12 +371,13 @@ def _apply_session_filter(frame: pd.DataFrame, *, session: str) -> pd.DataFrame:
         return frame[frame["is_postmarket"].fillna(False).astype(bool)].copy()
 
     minute = frame["ts"].dt.hour * 60 + frame["ts"].dt.minute
+    closing = frame["ts"].dt.date.map(regular_close_minute)
     if mode == "rth":
-        mask = (minute >= RTH_START_MINUTE) & (minute < RTH_END_MINUTE)
+        mask = (minute >= RTH_START_MINUTE) & (minute < closing)
     elif mode == "premarket":
         mask = minute < RTH_START_MINUTE
     elif mode == "postmarket":
-        mask = minute >= RTH_END_MINUTE
+        mask = minute >= closing
     else:
         mask = pd.Series([True] * len(frame), index=frame.index)
 
