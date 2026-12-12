@@ -8,9 +8,8 @@ from pathlib import Path
 from nicegui import app, ui
 
 from backtester.gui.pages.compare_page import render_compare_page
-from backtester.gui.pages.configure_page import render_configure_page
+from backtester.gui.pages.design_page import render_design_page
 from backtester.gui.pages.results_page import render_results_page
-from backtester.gui.pages.sweep_page import render_sweep_page
 from backtester.gui.services.backtest_service import BacktestService
 from backtester.gui.services.config_service import ConfigService
 from backtester.gui.state import AppState, init_app_state
@@ -105,8 +104,7 @@ def _mount_static_assets() -> None:
 
 def _top_nav(active: str) -> None:
     links = [
-        ("Configure", "/"),
-        ("Sweep", "/sweep"),
+        ("Design", "/"),
         ("Compare", "/compare"),
         ("Results", "/results"),
     ]
@@ -125,9 +123,8 @@ def _top_nav(active: str) -> None:
             ui.badge("Phase 3", color="primary")
         with ui.row().classes("items-center gap-1"):
             for label, route in links:
-                props = "flat color=white"
-                if route == active:
-                    props = "unelevated color=primary"
+                is_active = (route == "/" and active in {"/", "/sweep", "/configure"}) or route == active
+                props = "unelevated color=primary" if is_active else "flat color=white"
                 ui.button(label, on_click=lambda dest=route: ui.navigate.to(dest)).props(props)
             ui.switch("Dark", value=dark_enabled, on_change=on_theme_change).props("dense color=amber").classes(
                 "bt-theme-switch ml-2 text-white"
@@ -141,14 +138,34 @@ def launch(port: int = 8050, output_root: str = "outputs", reload: bool = False)
     _inject_theme()
 
     @ui.page("/")
-    def configure_page() -> None:
+    def design_page() -> None:
         _top_nav("/")
-        render_configure_page(ctx.state, ctx.config_service, ctx.backtest_service)
+        render_design_page(
+            ctx.state,
+            ctx.config_service,
+            ctx.backtest_service,
+            initial_section="configure",
+        )
+
+    @ui.page("/configure")
+    def configure_alias_page() -> None:
+        _top_nav("/configure")
+        render_design_page(
+            ctx.state,
+            ctx.config_service,
+            ctx.backtest_service,
+            initial_section="configure",
+        )
 
     @ui.page("/sweep")
-    def sweep_page() -> None:
+    def sweep_alias_page() -> None:
         _top_nav("/sweep")
-        render_sweep_page(ctx.state, ctx.backtest_service)
+        render_design_page(
+            ctx.state,
+            ctx.config_service,
+            ctx.backtest_service,
+            initial_section="sweep",
+        )
 
     @ui.page("/compare")
     def compare_page() -> None:

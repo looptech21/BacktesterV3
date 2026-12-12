@@ -63,10 +63,14 @@ class ConfigForm:
         config_service: ConfigService,
         initial_config: RunConfig,
         on_change: Callable[[RunConfig], None] | None = None,
+        show_yaml_toggle: bool = True,
+        show_run_setup_meta: bool = True,
     ) -> None:
         self.config_service = config_service
         self.config = initial_config
         self.on_change = on_change
+        self.show_yaml_toggle = bool(show_yaml_toggle)
+        self.show_run_setup_meta = bool(show_run_setup_meta)
         self.controls: dict[str, Any] = {}
         self._error_label = None
         self._mode_toggle = None
@@ -93,6 +97,12 @@ class ConfigForm:
                 with ui.row().classes("gap-2"):
                     ui.button("Apply YAML", on_click=self._apply_yaml).props("color=primary")
                     ui.button("Revert YAML", on_click=self._reset_yaml).props("flat")
+
+            if not self.show_yaml_toggle:
+                if self._mode_toggle is not None:
+                    self._mode_toggle.visible = False
+                if self._yaml_container is not None:
+                    self._yaml_container.visible = False
 
         self._render_form_fields()
         self._set_mode("form")
@@ -121,7 +131,8 @@ class ConfigForm:
         cfg = self.config
 
         with self._form_container:
-            with ui.card().classes("w-full"):
+            run_setup_card = ui.card().classes("w-full")
+            with run_setup_card:
                 ui.label("Run Setup").classes("text-lg font-semibold")
                 with ui.grid(columns=2).classes("w-full gap-3"):
                     self.controls["run_name"] = ui.input(
@@ -134,19 +145,30 @@ class ConfigForm:
                         value=str(cfg.output.dir),
                         on_change=lambda _: self._apply_form(),
                     )
+            run_setup_card.visible = self.show_run_setup_meta
 
             with ui.card().classes("w-full"):
                 ui.label("Period").classes("text-lg font-semibold")
+                month_options = self._available_month_options_for_root(
+                    str(cfg.data.parquet_root),
+                    cfg.period.start_date,
+                    cfg.period.end_date,
+                )
+                default_start_month = cfg.period.start_date.strftime("%Y-%m")
+                default_end_month = cfg.period.end_date.strftime("%Y-%m")
+                start_month, end_month = self._coerce_month_pair(month_options, default_start_month, default_end_month)
                 with ui.grid(columns=2).classes("w-full gap-3"):
-                    self.controls["period.start_date"] = ui.input(
-                        "Start Date (YYYY-MM-DD)",
-                        value=str(cfg.period.start_date),
-                        on_change=lambda _: self._apply_form(),
+                    self.controls["period.start_month"] = ui.select(
+                        label="Start Month",
+                        options=month_options,
+                        value=start_month,
+                        on_change=lambda _: self._on_period_month_changed(),
                     )
-                    self.controls["period.end_date"] = ui.input(
-                        "End Date (YYYY-MM-DD)",
-                        value=str(cfg.period.end_date),
-                        on_change=lambda _: self._apply_form(),
+                    self.controls["period.end_month"] = ui.select(
+                        label="End Month",
+                        options=month_options,
+                        value=end_month,
+                        on_change=lambda _: self._on_period_month_changed(),
                     )
 
             with ui.card().classes("w-full"):
@@ -476,6 +498,16 @@ class ConfigForm:
                             value=ep.allow_scale_in,
                             on_change=lambda _: self._apply_form(),
                         )
+                        self.controls["setups.episodic_pivot.premarket_gate_source_mode"] = ui.select(
+                            label="Premarket Gate Source",
+                            options={
+                                "precomputed_preferred": "Precomputed Preferred",
+                                "require_precomputed": "Require Precomputed",
+                                "proxy_only": "Proxy Only",
+                            },
+                            value=ep.premarket_gate_source_mode,
+                            on_change=lambda _: self._apply_form(),
+                        )
 
             with ui.expansion("Advanced: Execution", icon="settings").classes("w-full"):
                 with ui.card().classes("w-full"):
@@ -533,6 +565,15 @@ class ConfigForm:
                                 "full": "Full Session (Execution)",
                             },
                             value=ex.order_session_scope,
+                            on_change=lambda _: self._apply_form(),
+                        )
+                        self.controls["execution.exit_session_scope"] = ui.select(
+                            label="Exit Session Scope",
+                            options={
+                                "rth_only": "RTH Only (Exits)",
+                                "full": "Full Session (Exits)",
+                            },
+                            value=ex.exit_session_scope,
                             on_change=lambda _: self._apply_form(),
                         )
                         self.controls["execution.force_flatten_on_end"] = ui.switch(
@@ -595,6 +636,64 @@ class ConfigForm:
         if self._error_label is not None:
             self._error_label.text = message
 
+    def _available_month_options_for_root(self, root_value: str, fallback_start: date, fallback_end: date) -> list[str]:
+        options = self.config_service.available_months_for_parquet_root(Path(root_value))
+        if options:
+            return options
+        detected = self.config_service.detect_period_for_parquet_root(Path(root_value))
+        if detected is not None:
+            return self.config_service.expand_month_range(detected[0], detected[1])
+        fallback = self.config_service.expand_month_range(fallback_start, fallback_end)
+        if fallback:
+            return fallback
+        return [fallback_start.strftime("%Y-%m")]
+
+    @staticmethod
+    def _coerce_month_pair(month_options: list[str], start_month: str, end_month: str) -> tuple[str, str]:
+        if not month_options:
+            return start_month, end_month
+        start_value = start_month if start_month in month_options else month_options[0]
+        end_value = end_month if end_month in month_options else month_options[-1]
+        if month_options.index(start_value) > month_options.index(end_value):
+            end_value = start_value
+        return start_value, end_value
+
+    def _sync_month_controls(self, root_value: str, *, set_full_range: bool) -> bool:
+        start_control = self.controls.get("period.start_month")
+        end_control = self.controls.get("period.end_month")
+        if start_control is None or end_control is None:
+            return False
+
+        fallback_start = self.config.period.start_date
+        fallback_end = self.config.period.end_date
+        month_options = self._available_month_options_for_root(root_value, fallback_start, fallback_end)
+        if not month_options:
+            return False
+
+        start_control.options = month_options
+        end_control.options = month_options
+
+        if set_full_range:
+            start_value = month_options[0]
+            end_value = month_options[-1]
+        else:
+            start_value = str(start_control.value or "").strip()
+            end_value = str(end_control.value or "").strip()
+
+        start_value, end_value = self._coerce_month_pair(month_options, start_value, end_value)
+        start_control.value = start_value
+        end_control.value = end_value
+        start_control.update()
+        end_control.update()
+        return True
+
+    def _on_period_month_changed(self) -> None:
+        root_control = self.controls.get("data.parquet_root")
+        root_text = str(root_control.value).strip() if root_control is not None else ""
+        if root_text:
+            self._sync_month_controls(root_text, set_full_range=False)
+        self._apply_form()
+
     def _set_period_hint_from_root(self, root_value: str) -> None:
         if self._period_hint_label is None:
             return
@@ -643,19 +742,18 @@ class ConfigForm:
             if notify:
                 ui.notify("Parquet Root is empty", type="warning")
             return
-        detected = self.config_service.detect_period_for_parquet_root(Path(root_text))
-        if detected is None:
+        if not self._sync_month_controls(root_text, set_full_range=True):
             self._set_period_hint_from_root(root_text)
             if notify:
                 ui.notify("Could not detect period from selected data root", type="warning")
             return
-        start_day, end_day = detected
-        self.controls["period.start_date"].value = str(start_day)
-        self.controls["period.end_date"].value = str(end_day)
+
+        start_month = str(self.controls["period.start_month"].value or "")
+        end_month = str(self.controls["period.end_month"].value or "")
         self._set_period_hint_from_root(root_text)
         self._apply_form()
         if notify:
-            ui.notify(f"Applied detected period: {start_day} to {end_day}", type="positive")
+            ui.notify(f"Applied detected period months: {start_month} to {end_month}", type="positive")
 
     def _reset_yaml(self) -> None:
         if self._yaml_editor is not None:
@@ -696,8 +794,12 @@ class ConfigForm:
         data["run_name"] = str(controls["run_name"].value).strip() or "backtest_run"
         data["output"]["dir"] = str(controls["output_dir"].value).strip()
 
-        data["period"]["start_date"] = date.fromisoformat(str(controls["period.start_date"].value).strip())
-        data["period"]["end_date"] = date.fromisoformat(str(controls["period.end_date"].value).strip())
+        start_month = str(controls["period.start_month"].value or "").strip()
+        end_month = str(controls["period.end_month"].value or "").strip()
+        start_day, _ = self.config_service.month_start_end(start_month)
+        _, end_day = self.config_service.month_start_end(end_month)
+        data["period"]["start_date"] = start_day
+        data["period"]["end_date"] = end_day
 
         data["data"]["parquet_root"] = str(controls["data.parquet_root"].value).strip()
         data["data"]["timezone"] = str(controls["data.timezone"].value).strip()
@@ -821,6 +923,9 @@ class ConfigForm:
         data["setups"]["episodic_pivot"]["allow_scale_in"] = bool(
             controls["setups.episodic_pivot.allow_scale_in"].value
         )
+        data["setups"]["episodic_pivot"]["premarket_gate_source_mode"] = str(
+            controls["setups.episodic_pivot.premarket_gate_source_mode"].value or "precomputed_preferred"
+        )
 
         data["execution"]["initial_cash"] = float(controls["execution.initial_cash"].value)
         data["execution"]["max_positions"] = int(controls["execution.max_positions"].value)
@@ -835,6 +940,9 @@ class ConfigForm:
         data["execution"]["allow_overnight"] = bool(controls["execution.allow_overnight"].value)
         data["execution"]["order_session_scope"] = str(
             controls["execution.order_session_scope"].value or "rth_only"
+        )
+        data["execution"]["exit_session_scope"] = str(
+            controls["execution.exit_session_scope"].value or "rth_only"
         )
         data["execution"]["force_flatten_on_end"] = bool(controls["execution.force_flatten_on_end"].value)
 

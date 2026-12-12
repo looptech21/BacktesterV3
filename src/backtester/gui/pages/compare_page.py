@@ -71,22 +71,37 @@ def _build_equity_chart(runs: list[RunSummary], backtest_service: BacktestServic
     return fig
 
 
+def _query_param(name: str) -> str | None:
+    try:
+        value = ui.context.client.request.query_params.get(name)
+    except Exception:
+        value = None
+    return value
+
+
+def resolve_group_filter_default(group_options: dict[str, str], requested_group: str | None) -> str:
+    if requested_group and requested_group in group_options:
+        return requested_group
+    return "all"
+
+
 def render_compare_page(backtest_service: BacktestService) -> None:
     with ui.column().classes("w-full max-w-[1200px] mx-auto gap-4 p-4"):
         ui.label("Compare").classes("text-3xl font-bold")
 
         # -- Filter bar --
         with ui.row().classes("w-full items-center gap-2"):
-            groups = backtest_service.state.db.list_sweep_groups()
+            groups = backtest_service.state.db.list_sweep_groups_stats()
             group_options: dict[str, str] = {"all": "All Runs"}
             for g in groups:
                 gid = g["group_id"]
                 group_options[gid] = f"Sweep {gid} ({g['run_count']} runs)"
 
+            requested_group = _query_param("group_id")
             group_select = ui.select(
                 label="Filter",
                 options=group_options,
-                value="all",
+                value=resolve_group_filter_default(group_options, requested_group),
             ).classes("min-w-[300px]")
 
             # Containers that will be rebuilt on filter change

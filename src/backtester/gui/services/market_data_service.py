@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from backtester.config import is_frozen_dataset_path
 from backtester.engine.split_adjustments import apply_backward_split_adjustments, load_split_events
 from backtester.gui.services.config_service import DATASET_PARQUET_BASE, TIMEFRAME_ORDER
 
@@ -69,6 +70,17 @@ class MarketDataService:
         ):
             return
 
+        if normalized_mode == "splits_backward":
+            if is_frozen_dataset_path(self.parquet_base):
+                normalized_mode = "none"
+                self._warn(
+                    "Split adjustment request ignored for frozen dataset root; bars are already split-adjusted."
+                )
+            else:
+                self._warn(
+                    "Split adjustment is enabled for chart loading; ensure this data root is not already split-adjusted."
+                )
+
         self._split_mode = normalized_mode
         self._split_events_file = normalized_file
         self._split_adjust_volume = bool(adjust_volume)
@@ -76,11 +88,6 @@ class MarketDataService:
         self._split_timezone = normalized_timezone
         self._split_cache_key = None
         self._split_events_cache = None
-
-        if normalized_mode == "splits_backward":
-            self._warn(
-                "Split adjustment is enabled for chart loading; frozen dataset is already split-adjusted and may be double-adjusted."
-            )
 
     def clear_runtime_warnings(self) -> None:
         self._runtime_warnings = []
@@ -281,14 +288,19 @@ class MarketDataService:
             try:
                 self._split_events_cache = load_split_events(
                     self._split_events_file,
-                    tickers={symbol},
+                    tickers=None,
                     end_date=self._split_end_date,
                 )
             except Exception as exc:
                 self._warn(f"Split adjustment unavailable: {exc}")
                 self._split_events_cache = {}
 
-        return self._split_events_cache or {}
+        events = self._split_events_cache or {}
+        symbol_upper = str(symbol or "").upper()
+        symbol_events = events.get(symbol_upper, [])
+        if not symbol_events:
+            return {}
+        return {symbol_upper: symbol_events}
 
     def _warn(self, message: str) -> None:
         if message not in self._runtime_warnings:

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from backtester.analysis.setup_decisions import load_or_build_setup_decision_artifacts
 from backtester.config import RunConfig
 from backtester.engine.lean_runner import is_docker_available
 from backtester.engine.runner import RunResult, run_pipeline
@@ -252,12 +253,29 @@ class BacktestService:
         if isinstance(manifest, dict):
             stages = list(manifest.get("stages", []))
 
+        setup_decision_artifacts = {
+            "setup_decisions": [],
+            "setup_decision_summary": {},
+            "scanner_rejections": [],
+        }
+        try:
+            setup_decision_artifacts = load_or_build_setup_decision_artifacts(run_dir)
+        except Exception:
+            setup_decision_artifacts = {
+                "setup_decisions": [],
+                "setup_decision_summary": {},
+                "scanner_rejections": [],
+            }
+
         return {
             "manifest": manifest,
             "metrics": metrics,
             "trades": trades,
             "run_config": run_config,
             "stages": stages,
+            "setup_decisions": setup_decision_artifacts.get("setup_decisions", []),
+            "setup_decision_summary": setup_decision_artifacts.get("setup_decision_summary", {}),
+            "scanner_rejections": setup_decision_artifacts.get("scanner_rejections", []),
         }
 
     @staticmethod

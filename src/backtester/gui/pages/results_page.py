@@ -82,6 +82,143 @@ def _prepare_trade_rows(trades: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return rows
 
 
+
+def _year_from_day(value: Any) -> str:
+    text = str(value or "").strip()
+    return text[:4] if len(text) >= 4 else ""
+
+
+def _normalize_filter_value(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw or raw.upper() == "ALL":
+        return "ALL"
+    return raw
+
+
+def _prepare_setup_decision_rows(decisions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for idx, item in enumerate(decisions):
+        if not isinstance(item, dict):
+            continue
+        row = dict(item)
+        row["_decision_row_id"] = str(row.get("candidate_key") or row.get("setup_lot_id") or f"decision_{idx}")
+        row["symbol"] = str(row.get("symbol", "")).upper()
+        row["setup_type"] = str(row.get("setup_type", ""))
+        row["status"] = str(row.get("status", ""))
+        row["trade_day"] = str(row.get("trade_day", ""))
+        row["scan_day"] = str(row.get("scan_day", ""))
+        row["year"] = _year_from_day(row.get("trade_day") or row.get("scan_day"))
+        row["entry_stage"] = int(row.get("entry_stage", 0) or 0)
+        row["rejection_count"] = int(row.get("rejection_count", 0) or 0)
+        row["submission_count"] = int(row.get("submission_count", 0) or 0)
+        row["entry_fill_count"] = int(row.get("entry_fill_count", 0) or 0)
+        row["final_reason_code"] = str(row.get("final_reason_code", ""))
+        row["final_reason_label"] = str(row.get("final_reason_label", ""))
+        row["final_reason_group"] = str(row.get("final_reason_group", ""))
+        row["final_reason_message"] = str(row.get("final_reason_message", ""))
+        linked_pnl = row.get("linked_trade_pnl_net")
+        row["linked_trade_pnl_net"] = "" if linked_pnl in (None, "") else _fmt_number(linked_pnl)
+        rows.append(row)
+
+    rows.sort(
+        key=lambda r: (
+            str(r.get("trade_day", "")),
+            str(r.get("symbol", "")),
+            str(r.get("setup_type", "")),
+            int(r.get("entry_stage", 0)),
+        )
+    )
+    return rows
+
+
+def _prepare_scanner_rejection_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(rows):
+        if not isinstance(item, dict):
+            continue
+        row = dict(item)
+        row["_scanner_row_id"] = f"scanner_{idx}"
+        row["symbol"] = str(row.get("symbol", "")).upper()
+        row["trade_day"] = str(row.get("trade_day", ""))
+        row["scan_day"] = str(row.get("scan_day", ""))
+        row["year"] = _year_from_day(row.get("trade_day") or row.get("scan_day"))
+        row["reason_code"] = str(row.get("reason_code", ""))
+        row["reason_label"] = str(row.get("reason_label", ""))
+        row["reason_group"] = str(row.get("reason_group", ""))
+        row["message"] = str(row.get("message", ""))
+        out.append(row)
+
+    out.sort(key=lambda r: (str(r.get("trade_day", "")), str(r.get("symbol", "")), str(r.get("reason_code", ""))))
+    return out
+
+
+def filter_setup_decision_rows(
+    rows: list[dict[str, Any]],
+    *,
+    symbol: str = "ALL",
+    setup_type: str = "ALL",
+    status: str = "ALL",
+    reason_group: str = "ALL",
+    year: str = "ALL",
+) -> list[dict[str, Any]]:
+    symbol_filter = _normalize_filter_value(symbol).upper()
+    setup_filter = _normalize_filter_value(setup_type).lower()
+    status_filter = _normalize_filter_value(status).lower()
+    reason_filter = _normalize_filter_value(reason_group).lower()
+    year_filter = _normalize_filter_value(year)
+
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        row_symbol = str(row.get("symbol", "")).upper()
+        row_setup = str(row.get("setup_type", "")).lower()
+        row_status = str(row.get("status", "")).lower()
+        row_reason_group = str(row.get("final_reason_group", "")).lower()
+        row_year = str(row.get("year", _year_from_day(row.get("trade_day") or row.get("scan_day"))))
+
+        if symbol_filter != "ALL" and row_symbol != symbol_filter:
+            continue
+        if setup_filter != "all" and row_setup != setup_filter:
+            continue
+        if status_filter != "all" and row_status != status_filter:
+            continue
+        if reason_filter != "all" and row_reason_group != reason_filter:
+            continue
+        if year_filter != "ALL" and row_year != year_filter:
+            continue
+        out.append(row)
+    return out
+
+
+def filter_scanner_rejection_rows(
+    rows: list[dict[str, Any]],
+    *,
+    symbol: str = "ALL",
+    reason_group: str = "ALL",
+    year: str = "ALL",
+) -> list[dict[str, Any]]:
+    symbol_filter = _normalize_filter_value(symbol).upper()
+    reason_filter = _normalize_filter_value(reason_group).lower()
+    year_filter = _normalize_filter_value(year)
+
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        row_symbol = str(row.get("symbol", "")).upper()
+        row_reason_group = str(row.get("reason_group", "")).lower()
+        row_year = str(row.get("year", _year_from_day(row.get("trade_day") or row.get("scan_day"))))
+        if symbol_filter != "ALL" and row_symbol != symbol_filter:
+            continue
+        if reason_filter != "all" and row_reason_group != reason_filter:
+            continue
+        if year_filter != "ALL" and row_year != year_filter:
+            continue
+        out.append(row)
+    return out
+
+
 def render_results_page(state: AppState, backtest_service: BacktestService) -> None:
     job_id_hint = _query_param("job_id")
     run_id_hint = _query_param("run_id")
@@ -96,6 +233,7 @@ def render_results_page(state: AppState, backtest_service: BacktestService) -> N
         progress = PipelineProgress()
         chart_container = ui.column().classes("w-full")
         trades_container = ui.column().classes("w-full")
+        setup_decisions_container = ui.column().classes("w-full")
         inspection_panel = TradeInspectionPanel()
         details_container = ui.column().classes("w-full")
 
@@ -127,6 +265,21 @@ def render_results_page(state: AppState, backtest_service: BacktestService) -> N
             if not isinstance(run_config, dict):
                 run_config = {}
             manifest = artifacts.get("manifest", {})
+
+            setup_decisions_raw = artifacts.get("setup_decisions", [])
+            if not isinstance(setup_decisions_raw, list):
+                setup_decisions_raw = []
+            setup_decisions = _prepare_setup_decision_rows(setup_decisions_raw)
+
+            setup_decision_summary = artifacts.get("setup_decision_summary", {})
+            if not isinstance(setup_decision_summary, dict):
+                setup_decision_summary = {}
+
+            scanner_rejections_raw = artifacts.get("scanner_rejections", [])
+            if not isinstance(scanner_rejections_raw, list):
+                scanner_rejections_raw = []
+            scanner_rejections = _prepare_scanner_rejection_rows(scanner_rejections_raw)
+
             if "starting_balance" not in metrics:
                 initial_cash = (
                     (run_config.get("execution") or {}).get("initial_cash")
@@ -208,6 +361,184 @@ def render_results_page(state: AppState, backtest_service: BacktestService) -> N
                 else:
                     inspection_panel.set_active_trade(None)
                     ui.label("No trades found.")
+
+            setup_decisions_container.clear()
+            with setup_decisions_container, ui.card().classes("w-full"):
+                ui.label("Setup Decisions").classes("text-lg font-semibold")
+                status_counts = setup_decision_summary.get("status_counts", {}) if isinstance(setup_decision_summary, dict) else {}
+                total_candidates = int(setup_decision_summary.get("total_candidates", len(setup_decisions)) or 0)
+                taken_total = int(status_counts.get("taken", 0))
+                rejected_total = int(status_counts.get("rejected", 0))
+                submitted_unfilled_total = int(status_counts.get("submitted_unfilled", 0))
+                not_triggered_total = int(status_counts.get("not_triggered", 0))
+                ui.label(
+                    f"Candidates: {total_candidates} | Taken: {taken_total} | Rejected: {rejected_total} | "
+                    f"Submitted-Unfilled: {submitted_unfilled_total} | Not Triggered: {not_triggered_total} | "
+                    f"Scanner Rejects: {len(scanner_rejections)}"
+                ).classes("text-slate-500")
+
+                if setup_decisions or scanner_rejections:
+                    symbol_options = ["ALL"] + sorted(
+                        {
+                            str(row.get("symbol", "")).upper()
+                            for row in setup_decisions + scanner_rejections
+                            if str(row.get("symbol", "")).strip()
+                        }
+                    )
+                    setup_options = ["ALL"] + sorted(
+                        {
+                            str(row.get("setup_type", "")).lower()
+                            for row in setup_decisions
+                            if str(row.get("setup_type", "")).strip()
+                        }
+                    )
+                    status_options = ["ALL", "taken", "rejected", "submitted_unfilled", "not_triggered"]
+                    reason_group_options = ["ALL"] + sorted(
+                        {
+                            str(row.get("final_reason_group", "")).lower()
+                            for row in setup_decisions
+                            if str(row.get("final_reason_group", "")).strip()
+                        }
+                        | {
+                            str(row.get("reason_group", "")).lower()
+                            for row in scanner_rejections
+                            if str(row.get("reason_group", "")).strip()
+                        }
+                    )
+                    year_options = ["ALL"] + sorted(
+                        {
+                            str(row.get("year", ""))
+                            for row in setup_decisions + scanner_rejections
+                            if str(row.get("year", "")).strip()
+                        }
+                    )
+
+                    with ui.row().classes("w-full gap-3 items-end"):
+                        symbol_filter = ui.select(symbol_options, value="ALL", label="Symbol").classes("min-w-[150px]")
+                        setup_filter = ui.select(setup_options, value="ALL", label="Setup").classes("min-w-[170px]")
+                        status_filter = ui.select(status_options, value="ALL", label="Status").classes("min-w-[180px]")
+                        reason_filter = ui.select(reason_group_options, value="ALL", label="Reason Group").classes(
+                            "min-w-[190px]"
+                        )
+                        year_filter = ui.select(year_options, value="ALL", label="Year").classes("min-w-[120px]")
+                        show_all_switch = ui.switch("Show all rows", value=False)
+
+                    cap_label = ui.label("").classes("text-xs text-slate-500")
+
+                    with ui.expansion("Taken Setups", icon="check_circle").classes("w-full"):
+                        taken_table = ui.table(
+                            columns=[
+                                {"name": "candidate_key", "label": "Candidate", "field": "candidate_key"},
+                                {"name": "symbol", "label": "Symbol", "field": "symbol"},
+                                {"name": "setup_type", "label": "Setup", "field": "setup_type"},
+                                {"name": "trade_day", "label": "Trade Day", "field": "trade_day"},
+                                {"name": "entry_stage", "label": "Stage", "field": "entry_stage"},
+                                {"name": "linked_trade_id", "label": "Trade ID", "field": "linked_trade_id"},
+                                {
+                                    "name": "linked_trade_pnl_net",
+                                    "label": "Linked PnL Net",
+                                    "field": "linked_trade_pnl_net",
+                                },
+                            ],
+                            rows=[],
+                            row_key="_decision_row_id",
+                            pagination=20,
+                        ).classes("w-full")
+
+                    with ui.expansion("Not Taken Setups", icon="cancel").classes("w-full"):
+                        rejected_table = ui.table(
+                            columns=[
+                                {"name": "candidate_key", "label": "Candidate", "field": "candidate_key"},
+                                {"name": "symbol", "label": "Symbol", "field": "symbol"},
+                                {"name": "setup_type", "label": "Setup", "field": "setup_type"},
+                                {"name": "trade_day", "label": "Trade Day", "field": "trade_day"},
+                                {"name": "entry_stage", "label": "Stage", "field": "entry_stage"},
+                                {"name": "status", "label": "Status", "field": "status"},
+                                {"name": "final_reason_group", "label": "Reason Group", "field": "final_reason_group"},
+                                {"name": "final_reason_label", "label": "Final Reason", "field": "final_reason_label"},
+                                {
+                                    "name": "final_reason_message",
+                                    "label": "Message",
+                                    "field": "final_reason_message",
+                                },
+                                {"name": "rejection_count", "label": "Reject #", "field": "rejection_count"},
+                                {"name": "submission_count", "label": "Submit #", "field": "submission_count"},
+                            ],
+                            rows=[],
+                            row_key="_decision_row_id",
+                            pagination=20,
+                        ).classes("w-full")
+
+                    with ui.expansion("Pre-Setup Rejections", icon="filter_alt").classes("w-full"):
+                        scanner_table = ui.table(
+                            columns=[
+                                {"name": "symbol", "label": "Symbol", "field": "symbol"},
+                                {"name": "trade_day", "label": "Trade Day", "field": "trade_day"},
+                                {"name": "reason_group", "label": "Reason Group", "field": "reason_group"},
+                                {"name": "reason_label", "label": "Reason", "field": "reason_label"},
+                                {"name": "message", "label": "Message", "field": "message"},
+                            ],
+                            rows=[],
+                            row_key="_scanner_row_id",
+                            pagination=20,
+                        ).classes("w-full")
+
+                    row_cap = 2000
+
+                    def apply_setup_decision_filters() -> None:
+                        filtered = filter_setup_decision_rows(
+                            setup_decisions,
+                            symbol=str(symbol_filter.value or "ALL"),
+                            setup_type=str(setup_filter.value or "ALL"),
+                            status=str(status_filter.value or "ALL"),
+                            reason_group=str(reason_filter.value or "ALL"),
+                            year=str(year_filter.value or "ALL"),
+                        )
+                        scanner_filtered = filter_scanner_rejection_rows(
+                            scanner_rejections,
+                            symbol=str(symbol_filter.value or "ALL"),
+                            reason_group=str(reason_filter.value or "ALL"),
+                            year=str(year_filter.value or "ALL"),
+                        )
+
+                        taken_rows = [row for row in filtered if str(row.get("status", "")).lower() == "taken"]
+                        not_taken_rows = [row for row in filtered if str(row.get("status", "")).lower() != "taken"]
+
+                        hidden_taken = 0
+                        hidden_not_taken = 0
+                        hidden_scanner = 0
+                        if not bool(show_all_switch.value):
+                            if len(taken_rows) > row_cap:
+                                hidden_taken = len(taken_rows) - row_cap
+                                taken_rows = taken_rows[:row_cap]
+                            if len(not_taken_rows) > row_cap:
+                                hidden_not_taken = len(not_taken_rows) - row_cap
+                                not_taken_rows = not_taken_rows[:row_cap]
+                            if len(scanner_filtered) > row_cap:
+                                hidden_scanner = len(scanner_filtered) - row_cap
+                                scanner_filtered = scanner_filtered[:row_cap]
+
+                        taken_table.rows = taken_rows
+                        taken_table.update()
+                        rejected_table.rows = not_taken_rows
+                        rejected_table.update()
+                        scanner_table.rows = scanner_filtered
+                        scanner_table.update()
+
+                        hidden_total = hidden_taken + hidden_not_taken + hidden_scanner
+                        if hidden_total > 0:
+                            cap_label.text = (
+                                f"Row cap active ({row_cap} per table). Hidden rows: {hidden_total}. Toggle 'Show all rows' to load all."
+                            )
+                        else:
+                            cap_label.text = ""
+
+                    for control in (symbol_filter, setup_filter, status_filter, reason_filter, year_filter):
+                        control.on("update:model-value", lambda _e=None: apply_setup_decision_filters())
+                    show_all_switch.on("update:model-value", lambda _e=None: apply_setup_decision_filters())
+                    apply_setup_decision_filters()
+                else:
+                    ui.label("No setup decision artifacts found for this run.").classes("text-slate-500")
 
             details_container.clear()
             with details_container:

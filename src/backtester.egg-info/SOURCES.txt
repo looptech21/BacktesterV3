@@ -14,11 +14,13 @@ src/backtester.egg-info/top_level.txt
 src/backtester/analysis/__init__.py
 src/backtester/analysis/comparison.py
 src/backtester/analysis/metrics.py
+src/backtester/analysis/setup_decisions.py
 src/backtester/engine/__init__.py
 src/backtester/engine/data_converter.py
 src/backtester/engine/lean_ingest.py
 src/backtester/engine/lean_runner.py
 src/backtester/engine/runner.py
+src/backtester/engine/split_adjustments.py
 src/backtester/engine/trade_matcher.py
 src/backtester/engine/algorithm/QM_MVP.py
 src/backtester/engine/algorithm/__init__.py
@@ -41,6 +43,7 @@ src/backtester/gui/components/trade_inspection.py
 src/backtester/gui/pages/__init__.py
 src/backtester/gui/pages/compare_page.py
 src/backtester/gui/pages/configure_page.py
+src/backtester/gui/pages/design_page.py
 src/backtester/gui/pages/results_page.py
 src/backtester/gui/pages/sweep_page.py
 src/backtester/gui/services/__init__.py
@@ -52,3 +55,4 @@ src/backtester/gui/static/vendor/lightweight-charts.standalone.production.js
 src/backtester/sweep/__init__.py
 src/backtester/sweep/grid.py
 tests/test_comparison.py
+tests/test_config_split_adjustments.py

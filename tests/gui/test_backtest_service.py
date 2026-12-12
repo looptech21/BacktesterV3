@@ -90,6 +90,9 @@ def test_backtest_service_start_run_success_persists_run(tmp_path, monkeypatch):
         assert len(runs) == 1
         artifacts = service.load_run_artifacts(Path(runs[0].run_dir))
         assert artifacts["metrics"]["net_pnl"] == 10.5
+        assert isinstance(artifacts.get("setup_decisions"), list)
+        assert isinstance(artifacts.get("setup_decision_summary"), dict)
+        assert isinstance(artifacts.get("scanner_rejections"), list)
 
     asyncio.run(scenario())
 
@@ -196,3 +199,53 @@ def test_backtest_service_start_sweep_runs_all_configs(tmp_path, monkeypatch):
         assert len(group_runs) == 3
 
     asyncio.run(scenario())
+
+
+def test_load_run_artifacts_builds_setup_decisions_for_legacy_run(tmp_path):
+    state = init_app_state(tmp_path / "outputs")
+    service = BacktestService(state)
+
+    run_dir = tmp_path / "outputs" / "legacy_run"
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    write_json(run_dir / "run_manifest.json", {"stages": [], "metrics_summary": {}})
+    write_json(run_dir / "metrics_summary.json", {"net_pnl": 0.0})
+    write_json(run_dir / "trades.json", [])
+    write_json(run_dir / "run_config.json", _sample_config(tmp_path).model_dump(mode="json"))
+
+    setup_trace = [
+        {
+            "event_type": "candidate_created",
+            "event_ts_utc": "2024-01-02T14:30:00+00:00",
+            "symbol": "TSLA",
+            "setup_type": "common_breakout",
+            "scan_day": "2024-01-02",
+            "trade_day": "2024-01-02",
+            "entry_stage": 1,
+            "setup_lot_id": "TSLA|2024-01-02|common_breakout|s1",
+        },
+        {
+            "event_type": "entry_rejected",
+            "event_ts_utc": "2024-01-02T14:31:00+00:00",
+            "symbol": "TSLA",
+            "setup_type": "common_breakout",
+            "scan_day": "2024-01-02",
+            "trade_day": "2024-01-02",
+            "entry_stage": 1,
+            "setup_lot_id": "TSLA|2024-01-02|common_breakout|s1",
+            "reason_code": "ENTRY_QTY_ZERO",
+            "message": "qty zero",
+        },
+    ]
+    write_json(run_dir / "setup_trace.json", setup_trace)
+    write_json(run_dir / "lean_fills_normalized.json", [])
+
+    artifacts = service.load_run_artifacts(run_dir)
+    assert len(artifacts["setup_decisions"]) == 1
+    assert artifacts["setup_decisions"][0]["status"] == "rejected"
+    assert artifacts["setup_decision_summary"].get("total_candidates") == 1
+
+    # On-demand build persists files for subsequent fast loads.
+    assert (run_dir / "setup_decisions.json").exists()
+    assert (run_dir / "setup_decision_summary.json").exists()
+    assert (run_dir / "scanner_rejections.json").exists()

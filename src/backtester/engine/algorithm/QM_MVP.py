@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, unquote
 
 import pandas as pd
 
@@ -186,6 +187,7 @@ class QM_MVP(QCAlgorithm):
 
         self._bar_step_minutes = self._resolve_bar_step_minutes()
         self._order_session_scope = str(self.run_config.execution.order_session_scope or "rth_only")
+        self._exit_session_scope = str(self.run_config.execution.exit_session_scope or "rth_only")
         self._rth_start_minute = self._parse_hhmm_to_minute(self.run_config.data.rth_start, default=570)
         self._rth_end_minute = self._parse_hhmm_to_minute(self.run_config.data.rth_end, default=960)
 
@@ -211,6 +213,7 @@ class QM_MVP(QCAlgorithm):
             for t in self.tickers
         }
         self.pending_intents_by_day: dict[date, list[SetupIntent]] = {}
+        self._sorted_intents_by_day: dict[date, list[SetupIntent]] = {}
         self.intraday_state: dict[str, IntradayState] = {}
         self.pending_symbols: set[str] = set()
 
@@ -269,8 +272,7 @@ class QM_MVP(QCAlgorithm):
 
         self.precomputed_daily_indicators: dict[str, dict[date, dict[str, float]]] = {}
         self.precomputed_premarket_features: dict[str, dict[date, dict[str, float]]] = {}
-        self._load_precomputed_daily_indicators()
-        self._load_precomputed_premarket_features()
+        self._init_precomputed_sources()
 
         for ticker, symbol in self.symbol_map.items():
             self.Consolidate(symbol, Resolution.Daily, self._make_daily_handler(ticker))
@@ -354,71 +356,132 @@ class QM_MVP(QCAlgorithm):
             payload[str(column)] = value
         return payload
 
-    def _load_precomputed_daily_indicators(self) -> None:
-        self.precomputed_daily_indicators = {}
-        dataset_root = self._dataset_root_from_parquet_root()
-        if dataset_root is None:
+    def _init_precomputed_sources(self) -> None:
+        run_config = getattr(self, "run_config", None)
+        if run_config is None:
+            self._precomputed_years = []
+            dataset_root = None
+        else:
+            self._precomputed_years = self._year_range(run_config.period.start_date.year, run_config.period.end_date.year)
+            dataset_root = self._dataset_root_from_parquet_root()
+        self._indicators_root = dataset_root / "indicators_daily" if dataset_root is not None else None
+        self._premarket_root = dataset_root / "features_premarket" if dataset_root is not None else None
+        self._precomputed_indicator_loaded_symbols: set[str] = set()
+        self._precomputed_premarket_loaded_symbols: set[str] = set()
+
+    def _ensure_precomputed_sources(self) -> None:
+        if not hasattr(self, "_precomputed_years"):
+            self._init_precomputed_sources()
+
+    def _load_precomputed_symbol_frames(self, root: Path | None, symbol: str, *, error_key: str) -> pd.DataFrame | None:
+        self._ensure_precomputed_sources()
+        if root is None or not root.exists():
+            return None
+
+        symbol_dir = root / f"symbol={symbol}"
+        if not symbol_dir.exists():
+            return None
+
+        frames: list[pd.DataFrame] = []
+        for year in self._precomputed_years:
+            file_path = symbol_dir / f"year={year}.parquet"
+            if not file_path.exists():
+                continue
+            try:
+                frame = pd.read_parquet(file_path)
+            except builtins.Exception:
+                self.runtime_debug[error_key] = int(self.runtime_debug.get(error_key, 0)) + 1
+                continue
+            if frame.empty or "session_date" not in frame.columns:
+                continue
+            frame = frame.copy()
+            frame["session_date"] = pd.to_datetime(frame["session_date"], errors="coerce").dt.date
+            frame = frame.dropna(subset=["session_date"])
+            if frame.empty:
+                continue
+            frames.append(frame)
+
+        if not frames:
+            return None
+
+        merged = pd.concat(frames, ignore_index=True)
+        return merged.sort_values("session_date").drop_duplicates(subset=["session_date"], keep="last")
+
+    def _ensure_precomputed_indicator_symbol_loaded(self, symbol: str) -> None:
+        self._ensure_precomputed_sources()
+        if symbol in self._precomputed_indicator_loaded_symbols:
+            return
+        self._precomputed_indicator_loaded_symbols.add(symbol)
+
+        merged = self._load_precomputed_symbol_frames(
+            self._indicators_root,
+            symbol,
+            error_key="precomputed_indicator_load_errors",
+        )
+        if merged is None:
             return
 
-        indicators_root = dataset_root / "indicators_daily"
-        if not indicators_root.exists():
-            return
-
-        years = self._year_range(self.run_config.period.start_date.year, self.run_config.period.end_date.year)
-        rows_loaded = 0
-        for ticker in self.tickers:
-            symbol = str(ticker).upper()
-            symbol_dir = indicators_root / f"symbol={symbol}"
-            if not symbol_dir.exists():
+        by_day: dict[date, dict[str, float]] = {}
+        for _, row in merged.iterrows():
+            session_day = row.get("session_date")
+            if session_day is None:
                 continue
-
-            frames: list[pd.DataFrame] = []
-            for year in years:
-                file_path = symbol_dir / f"year={year}.parquet"
-                if not file_path.exists():
-                    continue
-                try:
-                    frame = pd.read_parquet(file_path)
-                except builtins.Exception:
-                    self.runtime_debug["precomputed_indicator_load_errors"] = (
-                        int(self.runtime_debug.get("precomputed_indicator_load_errors", 0)) + 1
-                    )
-                    continue
-                if frame.empty or "session_date" not in frame.columns:
-                    continue
-                frame = frame.copy()
-                frame["session_date"] = pd.to_datetime(frame["session_date"], errors="coerce").dt.date
-                frame = frame.dropna(subset=["session_date"])
-                if frame.empty:
-                    continue
-                frames.append(frame)
-
-            if not frames:
-                continue
-
-            merged = pd.concat(frames, ignore_index=True)
-            merged = merged.sort_values("session_date").drop_duplicates(subset=["session_date"], keep="last")
-            by_day: dict[date, dict[str, float]] = {}
-            for _, row in merged.iterrows():
-                session_day = row.get("session_date")
-                if session_day is None:
-                    continue
-                payload = self._normalize_indicator_payload(row)
-                if not payload:
-                    continue
+            payload = self._normalize_indicator_payload(row)
+            if payload:
                 by_day[session_day] = payload
 
-            if not by_day:
-                continue
+        if not by_day:
+            return
 
-            self.precomputed_daily_indicators[symbol] = by_day
-            rows_loaded += len(by_day)
-
+        self.precomputed_daily_indicators[symbol] = by_day
         self.runtime_debug["precomputed_indicator_symbols_loaded"] = len(self.precomputed_daily_indicators)
-        self.runtime_debug["precomputed_indicator_rows_loaded"] = rows_loaded
+        self.runtime_debug["precomputed_indicator_rows_loaded"] = int(
+            self.runtime_debug.get("precomputed_indicator_rows_loaded", 0)
+        ) + len(by_day)
+
+    def _ensure_precomputed_premarket_symbol_loaded(self, symbol: str) -> None:
+        self._ensure_precomputed_sources()
+        if symbol in self._precomputed_premarket_loaded_symbols:
+            return
+        self._precomputed_premarket_loaded_symbols.add(symbol)
+
+        merged = self._load_precomputed_symbol_frames(
+            self._premarket_root,
+            symbol,
+            error_key="precomputed_premarket_load_errors",
+        )
+        if merged is None:
+            return
+
+        by_day: dict[date, dict[str, float]] = {}
+        for _, row in merged.iterrows():
+            session_day = row.get("session_date")
+            if session_day is None:
+                continue
+            payload = self._normalize_indicator_payload(row)
+            if payload:
+                by_day[session_day] = payload
+
+        if not by_day:
+            return
+
+        self.precomputed_premarket_features[symbol] = by_day
+        self.runtime_debug["precomputed_premarket_symbols_loaded"] = len(self.precomputed_premarket_features)
+        self.runtime_debug["precomputed_premarket_rows_loaded"] = int(
+            self.runtime_debug.get("precomputed_premarket_rows_loaded", 0)
+        ) + len(by_day)
+
+    def _load_precomputed_daily_indicators(self) -> None:
+        self._init_precomputed_sources()
+        self.precomputed_daily_indicators = {}
+        self.runtime_debug["precomputed_indicator_symbols_loaded"] = 0
+        self.runtime_debug["precomputed_indicator_rows_loaded"] = 0
+        for ticker in self.tickers:
+            self._ensure_precomputed_indicator_symbol_loaded(str(ticker).upper())
 
     def _precomputed_indicator_row(self, ticker: str, day: date) -> dict[str, float] | None:
         symbol = str(ticker).upper()
+        self._ensure_precomputed_indicator_symbol_loaded(symbol)
         by_day = self.precomputed_daily_indicators.get(symbol)
         if not by_day:
             self.runtime_debug["precomputed_indicator_misses"] = int(
@@ -435,70 +498,16 @@ class QM_MVP(QCAlgorithm):
         return payload
 
     def _load_precomputed_premarket_features(self) -> None:
+        self._init_precomputed_sources()
         self.precomputed_premarket_features = {}
-        dataset_root = self._dataset_root_from_parquet_root()
-        if dataset_root is None:
-            return
-
-        features_root = dataset_root / "features_premarket"
-        if not features_root.exists():
-            return
-
-        years = self._year_range(self.run_config.period.start_date.year, self.run_config.period.end_date.year)
-        rows_loaded = 0
+        self.runtime_debug["precomputed_premarket_symbols_loaded"] = 0
+        self.runtime_debug["precomputed_premarket_rows_loaded"] = 0
         for ticker in self.tickers:
-            symbol = str(ticker).upper()
-            symbol_dir = features_root / f"symbol={symbol}"
-            if not symbol_dir.exists():
-                continue
-
-            frames: list[pd.DataFrame] = []
-            for year in years:
-                file_path = symbol_dir / f"year={year}.parquet"
-                if not file_path.exists():
-                    continue
-                try:
-                    frame = pd.read_parquet(file_path)
-                except builtins.Exception:
-                    self.runtime_debug["precomputed_premarket_load_errors"] = int(
-                        self.runtime_debug.get("precomputed_premarket_load_errors", 0)
-                    ) + 1
-                    continue
-                if frame.empty or "session_date" not in frame.columns:
-                    continue
-                frame = frame.copy()
-                frame["session_date"] = pd.to_datetime(frame["session_date"], errors="coerce").dt.date
-                frame = frame.dropna(subset=["session_date"])
-                if frame.empty:
-                    continue
-                frames.append(frame)
-
-            if not frames:
-                continue
-
-            merged = pd.concat(frames, ignore_index=True)
-            merged = merged.sort_values("session_date").drop_duplicates(subset=["session_date"], keep="last")
-            by_day: dict[date, dict[str, float]] = {}
-            for _, row in merged.iterrows():
-                session_day = row.get("session_date")
-                if session_day is None:
-                    continue
-                payload = self._normalize_indicator_payload(row)
-                if not payload:
-                    continue
-                by_day[session_day] = payload
-
-            if not by_day:
-                continue
-
-            self.precomputed_premarket_features[symbol] = by_day
-            rows_loaded += len(by_day)
-
-        self.runtime_debug["precomputed_premarket_symbols_loaded"] = len(self.precomputed_premarket_features)
-        self.runtime_debug["precomputed_premarket_rows_loaded"] = rows_loaded
+            self._ensure_precomputed_premarket_symbol_loaded(str(ticker).upper())
 
     def _precomputed_premarket_row(self, ticker: str, day: date) -> dict[str, float] | None:
         symbol = str(ticker).upper()
+        self._ensure_precomputed_premarket_symbol_loaded(symbol)
         by_day = self.precomputed_premarket_features.get(symbol)
         if not by_day:
             self.runtime_debug["precomputed_premarket_misses"] = int(
@@ -517,6 +526,7 @@ class QM_MVP(QCAlgorithm):
         return payload
 
     def _next_rth_open_utc(self, now_est: datetime) -> datetime:
+
         start_hour = self._rth_start_minute // 60
         start_minute = self._rth_start_minute % 60
         minute_of_day = now_est.hour * 60 + now_est.minute
@@ -548,6 +558,15 @@ class QM_MVP(QCAlgorithm):
         if raw == "running_lod":
             return "running_lod_at_entry"
         return raw
+
+    @staticmethod
+    def _intent_sort_key(item: SetupIntent) -> tuple[str, str, int, str]:
+        return (
+            item.symbol,
+            item.setup_type,
+            int(item.metadata.get("entry_stage", 0) or 0),
+            str(item.metadata.get("setup_lot_id", "")),
+        )
 
     def _entry_ladder_for_setup(self, setup_type: str) -> list[int]:
         if setup_type == "common_breakout":
@@ -1149,7 +1168,8 @@ class QM_MVP(QCAlgorithm):
             "close": float(bar.Close),
             "volume": float(bar.Volume),
         }
-        hist = pd.concat([self.daily_history[ticker], pd.DataFrame([row])], ignore_index=True)
+        hist = self.daily_history[ticker]
+        hist.loc[len(hist)] = row
         self.daily_history[ticker] = hist
 
         signal_day = self._next_trading_day(day)
@@ -1238,6 +1258,7 @@ class QM_MVP(QCAlgorithm):
                     scan_day=str(day),
                 )
         self.runtime_debug["intents_created"] += created_intents
+        self._sorted_intents_by_day[signal_day] = sorted(intents, key=self._intent_sort_key)
 
         # Evaluate daily exits for open positions
         symbol_lots = self._lots_for_symbol(ticker)
@@ -1346,23 +1367,22 @@ class QM_MVP(QCAlgorithm):
 
     @staticmethod
     def _build_order_tag(intent: OrderIntent) -> str:
-        role = str(intent.metadata.get("role", "entry"))
-        side = str(intent.side).upper()
-        return (
-            f"{ORDER_TAG_PREFIX}"
-            f"role={role}|"
-            f"side={side}|"
-            f"symbol={intent.symbol}|"
-            f"setup_type={intent.metadata.get('setup_type', 'unknown')}|"
-            f"signal_ts_utc={intent.signal_ts_utc.isoformat()}|"
-            f"trade_day={intent.metadata.get('trade_day', '')}|"
-            f"scan_day={intent.metadata.get('scan_day', '')}|"
-            f"exit_reason={intent.metadata.get('exit_reason', '')}|"
-            f"leakage_guard={intent.metadata.get('leakage_guard', 'strict_t_plus_1')}|"
-            f"setup_lot_id={intent.metadata.get('setup_lot_id', '')}|"
-            f"entry_stage={int(intent.metadata.get('entry_stage', 0) or 0)}|"
-            f"stop_mode={intent.metadata.get('stop_mode', '')}"
-        )
+        payload = {
+            "role": str(intent.metadata.get("role", "entry")),
+            "side": str(intent.side).upper(),
+            "symbol": str(intent.symbol),
+            "setup_type": str(intent.metadata.get("setup_type", "unknown")),
+            "signal_ts_utc": str(intent.signal_ts_utc.isoformat()),
+            "trade_day": str(intent.metadata.get("trade_day", "")),
+            "scan_day": str(intent.metadata.get("scan_day", "")),
+            "exit_reason": str(intent.metadata.get("exit_reason", "")),
+            "leakage_guard": str(intent.metadata.get("leakage_guard", "strict_t_plus_1")),
+            "setup_lot_id": str(intent.metadata.get("setup_lot_id", "")),
+            "entry_stage": str(int(intent.metadata.get("entry_stage", 0) or 0)),
+            "stop_mode": str(intent.metadata.get("stop_mode", "")),
+        }
+        encoded = "|".join(f"{key}={quote(value, safe='')}" for key, value in payload.items())
+        return f"{ORDER_TAG_PREFIX}{encoded}"
 
     @staticmethod
     def _parse_order_tag(tag: str) -> dict[str, str]:
@@ -1372,7 +1392,10 @@ class QM_MVP(QCAlgorithm):
             if "=" not in part:
                 continue
             key, value = part.split("=", 1)
-            parsed[key] = value
+            try:
+                parsed[key] = unquote(value)
+            except builtins.Exception:
+                parsed[key] = value
         return parsed
 
     def _extract_order_meta(self, order_event: Any) -> dict[str, Any] | None:
@@ -1517,7 +1540,7 @@ class QM_MVP(QCAlgorithm):
                 self.runtime_debug["forced_flatten_signals"] += 1
 
     def _process_exit_rules(self, data: Any, now_est: datetime, now_utc: datetime) -> None:
-        if self._order_session_scope == "rth_only" and not self._is_rth_time(now_est, include_end=True):
+        if self._exit_session_scope == "rth_only" and not self._is_rth_time(now_est, include_end=True):
             return
 
         close_window = self._is_close_window(now_est)
@@ -1640,17 +1663,14 @@ class QM_MVP(QCAlgorithm):
         if not day_intents:
             return
 
+        sorted_day_intents = self._sorted_intents_by_day.get(today)
+        if sorted_day_intents is None:
+            sorted_day_intents = sorted(day_intents, key=self._intent_sort_key)
+            self._sorted_intents_by_day[today] = sorted_day_intents
+
         reserved_margin = 0.0
         opening_context_updated: set[str] = set()
-        for intent in sorted(
-            day_intents,
-            key=lambda item: (
-                item.symbol,
-                item.setup_type,
-                int(item.metadata.get("entry_stage", 0) or 0),
-                str(item.metadata.get("setup_lot_id", "")),
-            ),
-        ):
+        for intent in sorted_day_intents:
             ticker = intent.symbol
             lot_id = str(intent.metadata.get("setup_lot_id", ""))
             if not lot_id:
@@ -1918,14 +1938,22 @@ class QM_MVP(QCAlgorithm):
             self.blocked_lot_ids_today.clear()
             self.submitted_lot_ids.clear()
             self.opening_context_by_ticker.clear()
+            self._sorted_intents_by_day = {k: v for k, v in self._sorted_intents_by_day.items() if k >= self.current_day}
 
         self._process_exit_rules(data, now_est, now_utc)
         self._process_entry_rules(data, now_est, now_utc)
 
         ready_intents = self.order_queue.pop_ready(now_utc)
-        if self._order_session_scope == "rth_only" and not self._is_rth_time(now_est, include_end=True):
+        if not self._is_rth_time(now_est, include_end=True):
             defer_to = self._next_rth_open_utc(now_est)
             for intent in ready_intents:
+                role = str(intent.metadata.get("role", "entry")).lower()
+                allow_now = (
+                    self._exit_session_scope == "full" if role == "exit" else self._order_session_scope == "full"
+                )
+                if allow_now:
+                    self._submit_order_intent(intent, now_utc)
+                    continue
                 deferred = OrderIntent(
                     experiment_id=intent.experiment_id,
                     symbol=intent.symbol,

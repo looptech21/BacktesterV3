@@ -254,3 +254,47 @@ def test_market_data_service_applies_split_adjustment_with_end_date_horizon(tmp_
     assert len(bars_2023_horizon) == 2
     assert bars_2023_horizon.iloc[0]["open"] == pytest.approx(2000.0 / 15.0)
     assert bars_2023_horizon.iloc[0]["volume"] == pytest.approx(1500.0)
+
+
+def test_market_data_service_ignores_split_adjustment_for_frozen_roots(tmp_path, monkeypatch):
+    base = tmp_path / "bars"
+    _write_year(
+        base / "5m" / "symbol=TSLA" / "year=2024.parquet",
+        [
+            {
+                "symbol": "TSLA",
+                "ts_utc": "2024-01-02T14:30:00+00:00",
+                "session_date": "2024-01-02",
+                "is_rth": True,
+                "is_premarket": False,
+                "is_postmarket": False,
+                "open": 100.0,
+                "high": 101.0,
+                "low": 99.0,
+                "close": 100.5,
+                "volume": 1000,
+            }
+        ],
+    )
+
+    monkeypatch.setattr("backtester.gui.services.market_data_service.is_frozen_dataset_path", lambda _: True)
+    service = MarketDataService(parquet_base=base)
+    service.configure_split_adjustment(
+        mode="splits_backward",
+        split_events_file=tmp_path / "events.parquet",
+        adjust_volume=True,
+        end_date=date(2024, 12, 31),
+        timezone="America/New_York",
+    )
+
+    warnings = service.pop_runtime_warnings()
+    assert any("already split-adjusted" in item for item in warnings)
+
+    bars = service.load_bars(
+        symbol="TSLA",
+        session="full",
+        timeframe="5m",
+        start=datetime(2024, 1, 2, 0, 0, tzinfo=UTC),
+        end=datetime(2024, 1, 3, 0, 0, tzinfo=UTC),
+    )
+    assert len(bars) == 1

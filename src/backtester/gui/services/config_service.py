@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+from calendar import monthrange
 from datetime import date
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
 import yaml
 
 from backtester.config import RunConfig
@@ -19,11 +22,14 @@ DEFAULT_PARQUET_ROOT = DATASET_PARQUET_BASE / "5m"
 DEFAULT_PERIOD_START = date(2018, 1, 1)
 DEFAULT_PERIOD_END = date(2025, 12, 31)
 TIMEFRAME_ORDER = {"1m": 0, "5m": 1, "15m": 2, "1h": 3, "1d": 4}
+MONTH_CACHE_DIRNAME = "month_index_cache"
+NY_TZ = "America/New_York"
 
 
 class ConfigService:
     def __init__(self, state: AppState) -> None:
         self.state = state
+        self._month_cache_mem: dict[str, tuple[dict[str, int], list[str]]] = {}
 
     def available_parquet_roots(self) -> list[Path]:
         roots: list[Path] = []
@@ -103,6 +109,7 @@ class ConfigService:
             },
             "execution": {
                 "order_session_scope": "rth_only",
+                "exit_session_scope": "rth_only",
             },
             "output": {"dir": self.state.output_root},
         }
@@ -138,6 +145,99 @@ class ConfigService:
     def lean_data_root_for_parquet_root(self, parquet_root: Path) -> Path:
         _, timeframe = self.session_timeframe_from_path(Path(parquet_root))
         return self.state.output_root / "lean_data" / f"timeframe_{timeframe}"
+
+    def available_months_for_parquet_root(self, parquet_root: Path) -> list[str]:
+        root = Path(parquet_root)
+        if not root.exists() or not root.is_dir():
+            return []
+
+        root_key = str(root.resolve())
+        cache_path = self._month_cache_file(root)
+
+        # Fast path for frozen dataset roots with manifests.
+        # Avoid expensive full-file fingerprinting/parquet scanning at GUI startup.
+        manifest_period = self._detect_period_from_manifests(root)
+        if manifest_period is not None:
+            manifest_fp = {
+                "manifest_start_ordinal": manifest_period[0].toordinal(),
+                "manifest_end_ordinal": manifest_period[1].toordinal(),
+            }
+            cached = self._month_cache_mem.get(root_key)
+            if cached is not None and cached[0] == manifest_fp:
+                return list(cached[1])
+
+            if cache_path.exists():
+                try:
+                    payload = json.loads(cache_path.read_text(encoding="utf-8"))
+                    cached_fp = payload.get("fingerprint")
+                    months = payload.get("months")
+                    if cached_fp == manifest_fp and isinstance(months, list):
+                        clean_months = sorted({str(m) for m in months if self._is_yyyy_mm(str(m))})
+                        self._month_cache_mem[root_key] = (manifest_fp, clean_months)
+                        return list(clean_months)
+                except Exception:
+                    pass
+
+            months = self.expand_month_range(manifest_period[0], manifest_period[1])
+            self._month_cache_mem[root_key] = (manifest_fp, months)
+            try:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                cache_path.write_text(
+                    json.dumps(
+                        {
+                            "parquet_root": root_key,
+                            "fingerprint": manifest_fp,
+                            "months": months,
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    ),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
+            return list(months)
+
+        files = sorted(root.glob("symbol=*/year=*.parquet"))
+        if not files:
+            return []
+
+        fingerprint = self._month_index_fingerprint(files)
+        cached = self._month_cache_mem.get(root_key)
+        if cached is not None and cached[0] == fingerprint:
+            return list(cached[1])
+
+        if cache_path.exists():
+            try:
+                payload = json.loads(cache_path.read_text(encoding="utf-8"))
+                cached_fp = payload.get("fingerprint")
+                months = payload.get("months")
+                if cached_fp == fingerprint and isinstance(months, list):
+                    clean_months = sorted({str(m) for m in months if self._is_yyyy_mm(str(m))})
+                    self._month_cache_mem[root_key] = (fingerprint, clean_months)
+                    return list(clean_months)
+            except Exception:
+                pass
+
+        months = self._compute_available_months(root, files)
+        self._month_cache_mem[root_key] = (fingerprint, months)
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(
+                json.dumps(
+                    {
+                        "parquet_root": root_key,
+                        "fingerprint": fingerprint,
+                        "months": months,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+        return list(months)
 
     def _detect_period_from_manifests(self, parquet_root: Path) -> tuple[date, date] | None:
         dataset_root = self._dataset_root_from_parquet_root(parquet_root)
@@ -184,6 +284,21 @@ class ConfigService:
             return root.parent
         return None
 
+    @staticmethod
+    def expand_month_range(start_day: date, end_day: date) -> list[str]:
+        if end_day < start_day:
+            return []
+        year = start_day.year
+        month = start_day.month
+        out: list[str] = []
+        while (year, month) <= (end_day.year, end_day.month):
+            out.append(f"{year:04d}-{month:02d}")
+            month += 1
+            if month > 12:
+                month = 1
+                year += 1
+        return out
+
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
@@ -204,3 +319,75 @@ class ConfigService:
         if path.name in TIMEFRAME_ORDER:
             return "full", path.name
         return "full", "custom"
+
+    @staticmethod
+    def month_start_end(month_text: str) -> tuple[date, date]:
+        year, month = month_text.split("-", 1)
+        year_i = int(year)
+        month_i = int(month)
+        start_day = date(year_i, month_i, 1)
+        end_day = date(year_i, month_i, monthrange(year_i, month_i)[1])
+        return start_day, end_day
+
+    @staticmethod
+    def _is_yyyy_mm(text: str) -> bool:
+        parts = text.split("-", 1)
+        if len(parts) != 2:
+            return False
+        year, month = parts
+        return len(year) == 4 and len(month) == 2 and year.isdigit() and month.isdigit()
+
+    def _month_index_fingerprint(self, files: list[Path]) -> dict[str, int]:
+        max_mtime_ns = 0
+        total_size = 0
+        for path in files:
+            try:
+                stat = path.stat()
+            except Exception:
+                continue
+            total_size += int(stat.st_size)
+            max_mtime_ns = max(max_mtime_ns, int(stat.st_mtime_ns))
+        return {
+            "file_count": len(files),
+            "total_size": total_size,
+            "max_mtime_ns": max_mtime_ns,
+        }
+
+    def _month_cache_file(self, parquet_root: Path) -> Path:
+        key = hashlib.sha1(str(parquet_root.resolve()).encode("utf-8")).hexdigest()[:16]
+        return self.state.output_root / "cache" / MONTH_CACHE_DIRNAME / f"{key}.json"
+
+    def _compute_available_months(self, parquet_root: Path, files: list[Path]) -> list[str]:
+        months: set[str] = set()
+        manifest_period = self._detect_period_from_manifests(parquet_root)
+        target_months = (
+            set(self.expand_month_range(manifest_period[0], manifest_period[1]))
+            if manifest_period is not None
+            else None
+        )
+
+        for file_path in files:
+            months.update(self._months_from_file(file_path))
+            if target_months and target_months.issubset(months):
+                break
+        return sorted(months)
+
+    @staticmethod
+    def _months_from_file(file_path: Path) -> set[str]:
+        for column in ("session_date", "ts_utc", "timestamp"):
+            try:
+                frame = pd.read_parquet(file_path, columns=[column])
+            except Exception:
+                continue
+            if column not in frame.columns:
+                continue
+            series = pd.to_datetime(frame[column], errors="coerce", utc=column in {"ts_utc", "timestamp"})
+            if series.isna().all():
+                continue
+            if column in {"ts_utc", "timestamp"}:
+                series = series.dt.tz_convert(NY_TZ)
+            month_values = series.dt.strftime("%Y-%m").dropna()
+            if month_values.empty:
+                continue
+            return {str(v) for v in month_values.tolist() if isinstance(v, str)}
+        return set()

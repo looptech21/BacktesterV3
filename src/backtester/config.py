@@ -22,6 +22,51 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 _FROZEN = ConfigDict(frozen=True)
+FROZEN_DATASET_ROOT = Path("/mnt/Daten/Backtest_data/processed_splitadjusted_OHLCV_1m5m15m1h1d")
+
+
+def _resolve_no_fail(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except OSError:
+        return path
+
+
+def is_frozen_dataset_path(path: Path | str) -> bool:
+    target = _resolve_no_fail(Path(path))
+    frozen = _resolve_no_fail(FROZEN_DATASET_ROOT)
+    return target == frozen or frozen in target.parents
+
+
+def discover_symbol_year_tickers(
+    parquet_root: Path | str,
+    *,
+    start_year: int | None = None,
+    end_year: int | None = None,
+) -> list[str]:
+    root = Path(parquet_root)
+    if not root.exists() or not root.is_dir():
+        return []
+
+    out: set[str] = set()
+    for path in root.glob("symbol=*/year=*.parquet"):
+        try:
+            year = int(path.stem.split("=", 1)[1])
+        except Exception:
+            continue
+        if start_year is not None and year < start_year:
+            continue
+        if end_year is not None and year > end_year:
+            continue
+
+        parent = path.parent.name
+        if not parent.startswith("symbol="):
+            continue
+        symbol = parent.split("=", 1)[1].strip().upper()
+        if symbol:
+            out.add(symbol)
+
+    return sorted(out)
 
 
 # ---------------------------------------------------------------------------
@@ -241,6 +286,7 @@ class ExecutionConfig(BaseModel):
     slippage_bps: float = 5.0
     leakage_guard: Literal["strict_t_plus_1"] = "strict_t_plus_1"
     order_session_scope: Literal["rth_only", "full"] = "rth_only"
+    exit_session_scope: Literal["rth_only", "full"] = "rth_only"
     entry_margin_buffer_pct: float = 0.02
     max_order_error_rate: float = 0.01
     long_only: bool = True
@@ -304,6 +350,15 @@ class RunConfig(BaseModel):
     runner: RunnerConfig = Field(default_factory=RunnerConfig)
     output: OutputConfig = Field(default_factory=OutputConfig)
 
+    @model_validator(mode="after")
+    def validate_split_mode_for_frozen_dataset(self) -> RunConfig:
+        if is_frozen_dataset_path(self.data.parquet_root) and self.data.split_adjustment_mode != "none":
+            raise ValueError(
+                "data.split_adjustment_mode must be 'none' for the frozen split-adjusted dataset root "
+                f"({FROZEN_DATASET_ROOT})."
+            )
+        return self
+
     def resolved_tickers(self, config_dir: Path | None = None) -> list[str]:
         tickers = list(self.universe.tickers)
         if self.universe.tickers_csv:
@@ -314,6 +369,14 @@ class RunConfig(BaseModel):
             for raw in text.replace("\n", ",").split(","):
                 if raw.strip():
                     tickers.append(raw.strip())
+        if self.universe.mode == "all":
+            tickers.extend(
+                discover_symbol_year_tickers(
+                    self.data.parquet_root,
+                    start_year=self.period.start_date.year,
+                    end_year=self.period.end_date.year,
+                )
+            )
         return sorted({t.upper() for t in tickers if t})
 
 

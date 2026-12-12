@@ -10,6 +10,7 @@ from backtester.engine.algorithm.exit_engine import (
     evaluate_intraday_stop,
     evaluate_partial_exit,
 )
+from backtester.models import OrderIntent
 
 
 def _make_config(parquet_root: str) -> RunConfig:
@@ -59,6 +60,44 @@ def test_intent_delay_uses_bar_step() -> None:
     assert algo._intent_delay() == timedelta(minutes=1)
 
 
+def test_order_tag_round_trip_preserves_setup_lot_id_with_pipes() -> None:
+    now = datetime(2024, 1, 2, 14, 30, tzinfo=timezone.utc)
+    intent = OrderIntent(
+        experiment_id="exp",
+        symbol="TSLA",
+        side="BUY",
+        order_type="MARKET",
+        signal_ts_utc=now,
+        created_ts_utc=now,
+        earliest_exec_ts_utc=now,
+        qty=10,
+        metadata={
+            "role": "entry",
+            "setup_type": "common_breakout",
+            "trade_day": "2024-01-02",
+            "scan_day": "2024-01-02",
+            "setup_lot_id": "TSLA|2024-01-02|common_breakout|s1",
+            "entry_stage": 1,
+            "stop_mode": "running_lod",
+        },
+    )
+
+    tag = QM_MVP._build_order_tag(intent)
+    parsed = QM_MVP._parse_order_tag(tag)
+    assert parsed.get("setup_lot_id") == "TSLA|2024-01-02|common_breakout|s1"
+
+
+def test_order_tag_parser_supports_legacy_plain_payloads() -> None:
+    legacy_tag = (
+        "b3v1|role=entry|side=BUY|symbol=TSLA|setup_type=common_breakout|"
+        "signal_ts_utc=2024-01-02T14:30:00%2B00:00|trade_day=2024-01-02|"
+        "scan_day=2024-01-02|setup_lot_id=TSLA|entry_stage=1|stop_mode=running_lod"
+    )
+    parsed = QM_MVP._parse_order_tag(legacy_tag)
+    assert parsed.get("symbol") == "TSLA"
+    assert parsed.get("setup_type") == "common_breakout"
+
+
 def test_exit_engine_intraday_stop_uses_bar_step_minutes() -> None:
     position = PositionSnapshot(
         experiment_id="exp",
@@ -104,3 +143,95 @@ def test_exit_engine_partial_exit_uses_bar_step_minutes() -> None:
     intent = evaluate_partial_exit(position, now_est, config, bar_step_minutes=15)
     assert intent is not None
     assert intent.earliest_exec_ts_utc == intent.signal_ts_utc + timedelta(minutes=15)
+
+
+def test_process_exit_rules_skips_outside_rth_when_exit_scope_rth_only() -> None:
+    algo = QM_MVP.__new__(QM_MVP)
+    algo._exit_session_scope = "rth_only"
+    algo._is_rth_time = lambda now_est, include_end=True: False
+    touched = {"called": False}
+
+    def _lots_for_symbol(*args, **kwargs):
+        touched["called"] = True
+        return []
+
+    algo._lots_for_symbol = _lots_for_symbol
+
+    algo._process_exit_rules(
+        data=SimpleNamespace(Bars={}),
+        now_est=datetime(2024, 1, 2, 8, 0, tzinfo=timezone.utc),
+        now_utc=datetime(2024, 1, 2, 13, 0, tzinfo=timezone.utc),
+    )
+
+    assert touched["called"] is False
+
+
+def test_on_data_allows_extended_hours_exit_when_exit_scope_full() -> None:
+    class _Queue:
+        def __init__(self, intents):
+            self._intents = list(intents)
+            self.enqueued = []
+
+        def pop_ready(self, _now):
+            out = list(self._intents)
+            self._intents = []
+            return out
+
+        def enqueue(self, intent):
+            self.enqueued.append(intent)
+
+    now_est = datetime(2024, 1, 2, 8, 0, tzinfo=timezone.utc)
+    now_utc = datetime(2024, 1, 2, 13, 0, tzinfo=timezone.utc)
+    defer_to = datetime(2024, 1, 2, 14, 30, tzinfo=timezone.utc)
+
+    entry_intent = OrderIntent(
+        experiment_id="exp",
+        symbol="TSLA",
+        side="BUY",
+        order_type="MARKET",
+        signal_ts_utc=now_utc,
+        created_ts_utc=now_utc,
+        earliest_exec_ts_utc=now_utc,
+        qty=10,
+        metadata={"role": "entry"},
+    )
+    exit_intent = OrderIntent(
+        experiment_id="exp",
+        symbol="TSLA",
+        side="SELL",
+        order_type="MARKET",
+        signal_ts_utc=now_utc,
+        created_ts_utc=now_utc,
+        earliest_exec_ts_utc=now_utc,
+        qty=10,
+        metadata={"role": "exit"},
+    )
+
+    algo = QM_MVP.__new__(QM_MVP)
+    algo.Time = now_est
+    algo.UtcTime = now_utc
+    algo.current_day = now_est.date()
+    algo.pending_symbols = set()
+    algo.blocked_lot_ids_today = set()
+    algo.submitted_lot_ids = set()
+    algo.opening_context_by_ticker = {}
+    algo._sorted_intents_by_day = {}
+    algo._exit_session_scope = "full"
+    algo._order_session_scope = "rth_only"
+    algo._is_rth_time = lambda _now, include_end=True: False
+    algo._next_rth_open_utc = lambda _now: defer_to
+    algo._process_exit_rules = lambda data, now_est, now_utc: None
+    algo._process_entry_rules = lambda data, now_est, now_utc: None
+    submitted: list[OrderIntent] = []
+    algo._submit_order_intent = lambda intent, _now: submitted.append(intent)
+    queue = _Queue([entry_intent, exit_intent])
+    algo.order_queue = queue
+
+    algo.OnData(SimpleNamespace())
+
+    assert len(submitted) == 1
+    assert str(submitted[0].metadata.get("role")) == "exit"
+    assert len(queue.enqueued) == 1
+    assert str(queue.enqueued[0].metadata.get("role")) == "entry"
+    assert queue.enqueued[0].earliest_exec_ts_utc == defer_to
+    assert bool(queue.enqueued[0].metadata.get("deferred_outside_rth")) is True

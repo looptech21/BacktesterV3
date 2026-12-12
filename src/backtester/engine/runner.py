@@ -15,6 +15,7 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any, Callable, Literal
 
+from backtester.analysis.setup_decisions import build_and_persist_setup_decision_artifacts
 from backtester.config import RunConfig
 from backtester.engine.data_converter import ConversionConfig, ConversionReport, convert_parquet_to_lean
 from backtester.engine.lean_ingest import load_lean_fills
@@ -137,6 +138,8 @@ def _stage_convert(
                 "split_events_loaded": report.split_events_loaded,
                 "symbols_with_splits": report.symbols_with_splits,
                 "rows_adjusted": report.rows_adjusted,
+                "unreadable_files": report.unreadable_files,
+                "unreadable_file_samples": report.unreadable_file_samples or [],
                 "source_layout": conv_config.source_layout,
                 "lean_feed_scope": conv_config.lean_feed_scope,
             },
@@ -347,6 +350,48 @@ def run_pipeline(
 
     stages: list[StageResult] = []
 
+    if config.universe.mode == "all" and not tickers:
+        error_message = (
+            "Universe mode 'all' resolved zero symbols for the selected parquet root and period. "
+            "Check data.parquet_root and period range."
+        )
+        stage = StageResult(
+            stage="convert",
+            status="error",
+            duration_ms=0,
+            detail={
+                "parquet_root": str(config.data.parquet_root),
+                "start_date": str(config.period.start_date),
+                "end_date": str(config.period.end_date),
+                "universe_mode": config.universe.mode,
+            },
+            error=error_message,
+        )
+        stages.append(stage)
+        manifest = _build_manifest(
+            exp_id=exp_id,
+            config=config,
+            run_dir=run_dir,
+            stages=stages,
+            trades=[],
+            metrics={},
+            tickers=tickers,
+            status="error",
+        )
+        write_json(run_dir / "run_manifest.json", manifest)
+        return RunResult(
+            experiment_id=exp_id,
+            run_name=config.run_name,
+            run_dir=run_dir,
+            config=config,
+            trades=[],
+            metrics={},
+            manifest=manifest,
+            status="error",
+            stages=stages,
+            error=error_message,
+        )
+
     # Stage 1: Convert Data
     stage1 = _stage_convert(config, tickers, run_dir, progress=progress_callback, dry_run=dry_run)
     stages.append(stage1)
@@ -402,6 +447,22 @@ def run_pipeline(
     write_json(run_dir / "trades.json", trades)
     if matching.violations:
         write_json(run_dir / "matching_violations.json", matching.violations)
+
+    # Build setup decision artifacts from setup trace + fills + matched trades.
+    # This is observability-only; pipeline remains non-fatal if artifact build fails.
+    try:
+        decision_artifacts = build_and_persist_setup_decision_artifacts(run_dir)
+        setup_decisions = decision_artifacts.get("setup_decisions", [])
+        scanner_rejections = decision_artifacts.get("scanner_rejections", [])
+        summary_payload = decision_artifacts.get("setup_decision_summary", {})
+        stage4.detail["setup_decisions_count"] = len(setup_decisions) if isinstance(setup_decisions, list) else 0
+        stage4.detail["scanner_rejections_count"] = (
+            len(scanner_rejections) if isinstance(scanner_rejections, list) else 0
+        )
+        if isinstance(summary_payload, dict):
+            stage4.detail["setup_decisions_status_counts"] = dict(summary_payload.get("status_counts", {}))
+    except Exception as exc:
+        stage4.detail["setup_decisions_warning"] = f"Failed to build setup decision artifacts: {exc}"
 
     # Stage 5: Compute Metrics
     stage5, metrics = _stage_metrics(trades, config, progress=progress_callback)

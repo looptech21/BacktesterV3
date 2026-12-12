@@ -120,6 +120,20 @@ class StateDB:
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS sweep_drafts (
+            draft_key TEXT PRIMARY KEY,
+            updated_at TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS saved_scenarios (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+        );
         """
         with self._connect() as conn:
             conn.executescript(schema)
@@ -265,6 +279,127 @@ class StateDB:
             }
             for row in rows
         ]
+
+    def list_sweep_groups_stats(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    sweep_group_id,
+                    COUNT(*) AS run_count,
+                    MIN(created_at) AS created_at,
+                    SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok_count,
+                    SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS error_count,
+                    SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) AS skipped_count
+                FROM runs
+                WHERE sweep_group_id IS NOT NULL
+                GROUP BY sweep_group_id
+                ORDER BY created_at DESC
+                """
+            ).fetchall()
+        return [
+            {
+                "group_id": str(row["sweep_group_id"]),
+                "run_count": int(row["run_count"]),
+                "created_at": str(row["created_at"]),
+                "ok_count": int(row["ok_count"] or 0),
+                "error_count": int(row["error_count"] or 0),
+                "skipped_count": int(row["skipped_count"] or 0),
+            }
+            for row in rows
+        ]
+
+    def save_sweep_draft(self, draft_key: str, payload: dict[str, Any]) -> None:
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO sweep_drafts (draft_key, updated_at, payload_json)
+                VALUES (?, ?, ?)
+                ON CONFLICT(draft_key) DO UPDATE SET
+                    updated_at=excluded.updated_at,
+                    payload_json=excluded.payload_json
+                """,
+                (draft_key, now, json.dumps(payload, default=str)),
+            )
+            conn.commit()
+
+    def load_sweep_draft(self, draft_key: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM sweep_drafts WHERE draft_key = ?",
+                (draft_key,),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            payload = json.loads(str(row["payload_json"] or "{}"))
+        except Exception:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        return payload
+
+    # ------------------------------------------------------------------
+    # Saved scenario CRUD
+    # ------------------------------------------------------------------
+
+    def save_scenario(self, name: str, payload: dict[str, Any]) -> int:
+        clean_name = str(name or "").strip()
+        if not clean_name:
+            raise ValueError("Scenario name must not be empty")
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO saved_scenarios (name, created_at, updated_at, payload_json)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    updated_at=excluded.updated_at,
+                    payload_json=excluded.payload_json
+                """,
+                (clean_name, now, now, json.dumps(payload, default=str)),
+            )
+            row = conn.execute("SELECT id FROM saved_scenarios WHERE name = ?", (clean_name,)).fetchone()
+            conn.commit()
+        if row is None:
+            raise RuntimeError("failed to persist scenario")
+        return int(row["id"])
+
+    def list_saved_scenarios(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, name, created_at, updated_at
+                FROM saved_scenarios
+                ORDER BY updated_at DESC
+                """
+            ).fetchall()
+        return [
+            {
+                "id": int(row["id"]),
+                "name": str(row["name"]),
+                "created_at": str(row["created_at"]),
+                "updated_at": str(row["updated_at"]),
+            }
+            for row in rows
+        ]
+
+    def get_scenario_payload(self, scenario_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM saved_scenarios WHERE id = ?",
+                (int(scenario_id),),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            payload = json.loads(str(row["payload_json"] or "{}"))
+        except Exception:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        return payload
 
     def list_runs_by_sweep_group(self, group_id: str) -> list[RunSummary]:
         with self._connect() as conn:

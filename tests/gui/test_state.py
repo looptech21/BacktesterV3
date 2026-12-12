@@ -122,3 +122,65 @@ def test_list_runs_by_sweep_group(tmp_path):
     grp_x_runs = state.db.list_runs_by_sweep_group("grp_x")
     assert len(grp_x_runs) == 2
     assert all(r.sweep_group_id == "grp_x" for r in grp_x_runs)
+
+
+
+def test_sweep_draft_save_and_load(tmp_path):
+    state = init_app_state(tmp_path / "outputs")
+    key = "sweep_draft:test"
+    payload = {
+        "schema_version": "1.0.0",
+        "name_template": "scenario_{index03}",
+        "rows": {"execution.max_positions": {"mode": "lock", "lock_value": 10, "sweep_values": []}},
+    }
+
+    state.db.save_sweep_draft(key, payload)
+    loaded = state.db.load_sweep_draft(key)
+    assert loaded is not None
+    assert loaded["name_template"] == "scenario_{index03}"
+    assert loaded["rows"]["execution.max_positions"]["lock_value"] == 10
+
+
+def test_list_sweep_groups_stats(tmp_path):
+    state = init_app_state(tmp_path / "outputs")
+
+    ok_run = _make_run_summary(tmp_path, "ok_1", sweep_group_id="grp_stats", idx=0)
+    ok_run.status = "ok"
+    err_run = _make_run_summary(tmp_path, "err_1", sweep_group_id="grp_stats", idx=1)
+    err_run.status = "error"
+    skip_run = _make_run_summary(tmp_path, "skip_1", sweep_group_id="grp_stats", idx=2)
+    skip_run.status = "skipped"
+
+    state.db.save_run(ok_run)
+    state.db.save_run(err_run)
+    state.db.save_run(skip_run)
+
+    stats = state.db.list_sweep_groups_stats()
+    assert len(stats) == 1
+    row = stats[0]
+    assert row["group_id"] == "grp_stats"
+    assert row["run_count"] == 3
+    assert row["ok_count"] == 1
+    assert row["error_count"] == 1
+    assert row["skipped_count"] == 1
+
+
+def test_saved_scenario_crud_roundtrip(tmp_path):
+    state = init_app_state(tmp_path / "outputs")
+    payload = {
+        "schema_version": "3.0.0",
+        "name_template": "scenario_{index03}",
+        "rows": {"execution.max_positions": {"mode": "lock", "lock_value": 10, "sweep_values": []}},
+    }
+
+    scenario_id = state.db.save_scenario("baseline_plan", payload)
+    assert scenario_id > 0
+
+    rows = state.db.list_saved_scenarios()
+    assert len(rows) == 1
+    assert rows[0]["name"] == "baseline_plan"
+
+    loaded = state.db.get_scenario_payload(scenario_id)
+    assert loaded is not None
+    assert loaded["schema_version"] == "3.0.0"
+    assert loaded["rows"]["execution.max_positions"]["lock_value"] == 10

@@ -50,6 +50,7 @@ def test_build_default_config_prefills_detected_parquet_root(tmp_path, monkeypat
     assert config.data.source_layout == "symbol_year"
     assert config.data.lean_feed_scope == "full"
     assert config.execution.order_session_scope == "rth_only"
+    assert config.execution.exit_session_scope == "rth_only"
     assert config.data.split_adjustment_mode == "none"
 
 
@@ -130,3 +131,51 @@ def test_lean_data_root_namespaced_by_timeframe(tmp_path):
     lean_root = service.lean_data_root_for_parquet_root(source_root)
 
     assert str(lean_root).endswith("outputs/lean_data/timeframe_15m")
+
+
+def test_available_months_for_parquet_root_builds_real_month_index_and_cache(tmp_path):
+    bars_root = tmp_path / "dataset" / "bars" / "5m"
+    target = bars_root / "symbol=TSLA" / "year=2024.parquet"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        [
+            {
+                "symbol": "TSLA",
+                "ts_utc": "2024-01-02T14:30:00+00:00",
+                "session_date": "2024-01-02",
+                "is_rth": True,
+                "is_premarket": False,
+                "is_postmarket": False,
+                "open": 100.0,
+                "high": 101.0,
+                "low": 99.5,
+                "close": 100.5,
+                "volume": 1000,
+            },
+            {
+                "symbol": "TSLA",
+                "ts_utc": "2024-03-04T14:30:00+00:00",
+                "session_date": "2024-03-04",
+                "is_rth": True,
+                "is_premarket": False,
+                "is_postmarket": False,
+                "open": 101.0,
+                "high": 102.0,
+                "low": 100.5,
+                "close": 101.5,
+                "volume": 1200,
+            },
+        ]
+    ).to_parquet(target, index=False)
+
+    state = init_app_state(tmp_path / "outputs")
+    service = ConfigService(state)
+
+    months_first = service.available_months_for_parquet_root(bars_root)
+    months_second = service.available_months_for_parquet_root(bars_root)
+
+    assert months_first == ["2024-01", "2024-03"]
+    assert months_second == months_first
+
+    cache_files = list((state.output_root / "cache" / "month_index_cache").glob("*.json"))
+    assert cache_files

@@ -308,3 +308,168 @@ def test_convert_parquet_to_lean_rejects_1d_root(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="bars/1d"):
         convert_parquet_to_lean(cfg)
+
+
+def test_convert_parquet_to_lean_empty_tickers_processes_all_symbols(tmp_path: Path) -> None:
+    parquet_root = tmp_path / "bars_5m"
+    _write_symbol_year_file(
+        parquet_root,
+        symbol="TSLA",
+        year=2024,
+        rows=[
+            {
+                "symbol": "TSLA",
+                "ts_utc": "2024-01-02T14:30:00+00:00",
+                "session_date": "2024-01-02",
+                "is_rth": True,
+                "is_premarket": False,
+                "is_postmarket": False,
+                "open": 100.0,
+                "high": 101.0,
+                "low": 99.0,
+                "close": 100.5,
+                "volume": 1000.0,
+            }
+        ],
+    )
+    _write_symbol_year_file(
+        parquet_root,
+        symbol="AAPL",
+        year=2024,
+        rows=[
+            {
+                "symbol": "AAPL",
+                "ts_utc": "2024-01-02T14:35:00+00:00",
+                "session_date": "2024-01-02",
+                "is_rth": True,
+                "is_premarket": False,
+                "is_postmarket": False,
+                "open": 200.0,
+                "high": 201.0,
+                "low": 199.0,
+                "close": 200.5,
+                "volume": 900.0,
+            }
+        ],
+    )
+
+    cfg = ConversionConfig(
+        parquet_root=parquet_root,
+        lean_data_root=tmp_path / "lean_data",
+        cache_root=tmp_path / "cache",
+        tickers=[],
+        start_date=date(2024, 1, 1),
+        end_date=date(2024, 1, 31),
+        timezone="America/New_York",
+        rth_start="09:30",
+        rth_end="16:00",
+        source_layout="symbol_year",
+        lean_feed_scope="full",
+        split_adjustment_mode="none",
+        split_events_file=tmp_path / "unused.parquet",
+        split_adjust_volume=True,
+    )
+
+    report = convert_parquet_to_lean(cfg)
+    assert report.converted_files == 2
+    assert (cfg.lean_data_root / "equity" / "usa" / "minute" / "tsla" / "20240102_trade.zip").exists()
+    assert (cfg.lean_data_root / "equity" / "usa" / "minute" / "aapl" / "20240102_trade.zip").exists()
+
+
+def test_convert_parquet_to_lean_reports_unreadable_parquet_samples(tmp_path: Path) -> None:
+    parquet_root = tmp_path / "bars_5m"
+    _write_symbol_year_file(
+        parquet_root,
+        symbol="TSLA",
+        year=2024,
+        rows=[
+            {
+                "symbol": "TSLA",
+                "ts_utc": "2024-01-02T14:30:00+00:00",
+                "session_date": "2024-01-02",
+                "is_rth": True,
+                "is_premarket": False,
+                "is_postmarket": False,
+                "open": 100.0,
+                "high": 101.0,
+                "low": 99.0,
+                "close": 100.5,
+                "volume": 1000.0,
+            }
+        ],
+    )
+
+    bad_file = parquet_root / "symbol=MSFT" / "year=2024.parquet"
+    bad_file.parent.mkdir(parents=True, exist_ok=True)
+    bad_file.write_text("not-a-parquet", encoding="utf-8")
+
+    cfg = ConversionConfig(
+        parquet_root=parquet_root,
+        lean_data_root=tmp_path / "lean_data",
+        cache_root=tmp_path / "cache",
+        tickers=[],
+        start_date=date(2024, 1, 1),
+        end_date=date(2024, 1, 31),
+        timezone="America/New_York",
+        rth_start="09:30",
+        rth_end="16:00",
+        source_layout="symbol_year",
+        lean_feed_scope="full",
+        split_adjustment_mode="none",
+        split_events_file=tmp_path / "unused.parquet",
+        split_adjust_volume=True,
+    )
+
+    report = convert_parquet_to_lean(cfg)
+    assert report.converted_files == 1
+    assert report.unreadable_files == 1
+    assert report.unreadable_file_samples is not None
+    assert any("symbol=MSFT" in sample for sample in report.unreadable_file_samples)
+
+
+def test_convert_parquet_to_lean_rejects_split_adjustment_for_frozen_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parquet_root = tmp_path / "bars_5m"
+    _write_symbol_year_file(
+        parquet_root,
+        symbol="TSLA",
+        year=2024,
+        rows=[
+            {
+                "symbol": "TSLA",
+                "ts_utc": "2024-01-02T14:30:00+00:00",
+                "session_date": "2024-01-02",
+                "is_rth": True,
+                "is_premarket": False,
+                "is_postmarket": False,
+                "open": 100.0,
+                "high": 101.0,
+                "low": 99.0,
+                "close": 100.5,
+                "volume": 1000.0,
+            }
+        ],
+    )
+    monkeypatch.setattr("backtester.engine.data_converter.is_frozen_dataset_path", lambda _: True)
+
+    cfg = ConversionConfig(
+        parquet_root=parquet_root,
+        lean_data_root=tmp_path / "lean_data",
+        cache_root=tmp_path / "cache",
+        tickers=["TSLA"],
+        start_date=date(2024, 1, 1),
+        end_date=date(2024, 1, 31),
+        timezone="America/New_York",
+        rth_start="09:30",
+        rth_end="16:00",
+        source_layout="symbol_year",
+        lean_feed_scope="full",
+        split_adjustment_mode="splits_backward",
+        split_events_file=tmp_path / "events.parquet",
+        split_adjust_volume=True,
+    )
+
+    with pytest.raises(ValueError, match="split adjustment must stay disabled"):
+        convert_parquet_to_lean(cfg)

@@ -17,6 +17,7 @@ from typing import Any, Literal
 
 import pandas as pd
 
+from backtester.config import is_frozen_dataset_path
 from backtester.engine.split_adjustments import (
     SplitAdjustmentError,
     apply_backward_split_adjustments,
@@ -60,6 +61,8 @@ class ConversionReport:
     split_events_loaded: int = 0
     symbols_with_splits: int = 0
     rows_adjusted: int = 0
+    unreadable_files: int = 0
+    unreadable_file_samples: list[str] | None = None
 
 
 def _symbol_year_files(parquet_root: Path, tickers: set[str], start: date, end: date) -> list[Path]:
@@ -252,6 +255,11 @@ def convert_parquet_to_lean(
     if conv_config.lean_feed_scope not in {"full", "rth"}:
         raise ValueError(f"unsupported lean_feed_scope: {conv_config.lean_feed_scope}")
 
+    if is_frozen_dataset_path(conv_config.parquet_root) and split_mode != "none":
+        raise ValueError(
+            "split adjustment must stay disabled (data.split_adjustment_mode=none) for the frozen split-adjusted dataset"
+        )
+
     split_events: dict[str, list[Any]] = {}
     split_source_fp = ""
     split_digest = ""
@@ -275,6 +283,8 @@ def convert_parquet_to_lean(
     total_rows_adjusted = 0
     symbols_with_splits_seen: set[str] = set()
     split_events_loaded = count_split_events(split_events)
+    unreadable_files = 0
+    unreadable_file_samples: list[str] = []
 
     rth_start_parts = conv_config.rth_start.split(":")
     rth_end_parts = conv_config.rth_end.split(":")
@@ -285,6 +295,9 @@ def convert_parquet_to_lean(
         try:
             raw = pd.read_parquet(file_path)
         except Exception:
+            unreadable_files += 1
+            if len(unreadable_file_samples) < 20:
+                unreadable_file_samples.append(str(file_path))
             continue
 
         df = _normalize_source_frame(raw)
@@ -292,9 +305,10 @@ def convert_parquet_to_lean(
             continue
 
         df["ticker"] = df["ticker"].astype(str).str.upper()
-        df = df[df["ticker"].isin(tickers_upper)].copy()
-        if df.empty:
-            continue
+        if tickers_upper:
+            df = df[df["ticker"].isin(tickers_upper)].copy()
+            if df.empty:
+                continue
 
         ts = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
         valid_ts = ts.notna()
@@ -379,6 +393,14 @@ def convert_parquet_to_lean(
             total_converted += 1
             total_rows += len(sorted_group)
 
+
+    if unreadable_files == len(files) and total_converted == 0 and total_skipped == 0 and total_rows == 0:
+        sample_text = ", ".join(unreadable_file_samples[:3])
+        raise RuntimeError(
+            "all candidate parquet files were unreadable during conversion"
+            + (f" (samples: {sample_text})" if sample_text else "")
+        )
+
     return ConversionReport(
         converted_files=total_converted,
         skipped_files=total_skipped,
@@ -386,4 +408,6 @@ def convert_parquet_to_lean(
         split_events_loaded=split_events_loaded,
         symbols_with_splits=len(symbols_with_splits_seen),
         rows_adjusted=total_rows_adjusted,
+        unreadable_files=unreadable_files,
+        unreadable_file_samples=(unreadable_file_samples or []),
     )
