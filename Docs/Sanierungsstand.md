@@ -43,6 +43,19 @@ Der GUI-Dienst nutzt für diese Prüfung eine eigene SQLite-Datenbank. Die erste
 
 Für jede Ausführung rechnet der Prüfer Ausgangspreis, Richtung, Stückzahl, Provision und Slippage anhand der konvertierten Minute nach. Die unabhängige Prüfung verwendete zusätzlich die ursprünglichen Monatsdateien. Bei gleichem Preis und gleicher Menge ändert eine höhere Provision die Zahlungsströme direkt. Die Preisabweichung ist bereits im Ausführungspreis enthalten.
 
+## Handelsjournal in der App
+
+In **Results** bleibt die Qualitätsbewertung beim Wechsel zwischen Übersicht, Journal, Setup-Entscheidungen und Laufdetails sichtbar. Für einen gespeicherten Lauf lässt sich die Ausführung so nachvollziehen.
+
+1. Unter **Setup decisions → Taken Setups** die Trade-IDs anklicken. Das Journal zeigt alle abgeschlossenen Teilpositionen des Setups. **Reset** hebt diese Eingrenzung und die übrigen Filter auf.
+2. In **Trade journal** nach Symbol, Setup, Nettoergebnis oder Ausstiegsgrund filtern. Jede Zeile entspricht einer abgeschlossenen Stückzahl. Mehrere Ausstiege können dieselbe Einstiegsorder haben. Die Nettosumme gilt für alle gefilterten Zeilen über alle Tabellenseiten. Offene Stücke stehen separat unter **Open lots**.
+3. Eine Zeile auswählen, um Signal, Kauf, Verkauf und Kosten zu sehen. **Price change** ist die Kursänderung vor Gebühren. **Net USD** enthält die anteiligen Gebühren. Slippage steckt bereits in den Ausführungspreisen. Fehlende Kostenangaben älterer Läufe bleiben offen.
+4. Tabellen- und Detailzeiten gelten für New York. Chartachsen und **Export CSV** verwenden UTC. Der Export enthält die gefilterten Zeilen mit der gespeicherten Genauigkeit.
+
+Die Charts können auch die lokalen Monatsdateien unter `session=…/timeframe=…` lesen. Für einen unbekannten oder fehlenden gespeicherten Pfad muss der Nutzer eine abweichende Kursquelle ausdrücklich wählen. Die Darstellung verändert weder Kursdateien noch gespeicherte Laufkennzahlen. Historische Ergebnisse bleiben ungeprüft.
+
+Bei der Eigenprüfung auf einer Datenbankkopie liessen sich die gespeicherte Konfiguration und die erste abgeschlossene Teilposition aller 17 Läufe mit solchen Positionen laden. Für diese 17 Beispiele wurden jeweils drei Charts erzeugt. Drei weitere Läufe enthielten keine abgeschlossenen Teilpositionen. In Edge wurden unter anderem die Läufe 16 und 20, die Verknüpfung mehrerer Teilverkäufe, eine leere Filterauswahl und der CSV-Export geprüft. In drei separaten Diagnoseläufen wurden Ausführungen, offene Stücke, abgeschlossene Teilpositionen und Gebühren abgeglichen. Diese Prüfung umfasst keine neue LEAN-Ausführung und keine Freigabe der Strategie.
+
 ## Stand der 21 Befunde
 
 | ID | Umsetzung und verbleibende Grenze |

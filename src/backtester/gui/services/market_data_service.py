@@ -27,7 +27,7 @@ class MarketDataService:
         self.parquet_base = Path(parquet_base or DATASET_PARQUET_BASE)
         self.max_cache_files = max(8, int(max_cache_files))
         self._catalog_cache: dict[str, list[str]] | None = None
-        self._file_cache: dict[str, pd.DataFrame] = {}
+        self._file_cache: dict[tuple[str, str | None], pd.DataFrame] = {}
 
         self._split_mode = "none"
         self._split_events_file: Path | None = None
@@ -109,15 +109,30 @@ class MarketDataService:
 
         ordered = sorted(set(timeframes), key=lambda tf: TIMEFRAME_ORDER.get(tf, 99))
         catalog = {session: list(ordered) for session in SESSIONS} if ordered else {}
+        if not catalog:
+            # Older saved runs point at separate per-session directories of monthly files.
+            for session in SESSIONS:
+                folder = self.parquet_base / f"session={session}"
+                monthly = [
+                    tf
+                    for tf in sorted(TIMEFRAME_ORDER, key=TIMEFRAME_ORDER.get)
+                    if next((folder / f"timeframe={tf}").glob("ohlcv_????-??.parquet"), None) is not None
+                ]
+                if monthly:
+                    catalog[session] = monthly
 
         self._catalog_cache = catalog
         return {session: list(timeframes) for session, timeframes in catalog.items()}
 
     def resolve_parquet_root(self, session: str, timeframe: str) -> Path | None:
-        del session
-        root = self.parquet_base / str(timeframe)
-        if root.exists() and root.is_dir():
+        if session not in SESSIONS or timeframe not in TIMEFRAME_ORDER:
+            return None
+        root = self.parquet_base / timeframe
+        if root.is_dir():
             return root
+        monthly = self.parquet_base / f"session={session}" / f"timeframe={timeframe}"
+        if monthly.is_dir():
+            return monthly
         return None
 
     def load_bars(
@@ -142,12 +157,18 @@ class MarketDataService:
             return _empty_bar_frame()
 
         bars: list[pd.DataFrame] = []
-        for year in _iter_years(start_ts, end_ts):
-            year_file = root / f"symbol={symbol_upper}" / f"year={year}.parquet"
-            if not year_file.exists():
+        monthly = root.name.startswith("timeframe=")
+        if monthly:
+            months = pd.period_range(start_ts.date(), end_ts.date(), freq="M")
+            files = [root / f"ohlcv_{month}.parquet" for month in months]
+        else:
+            folder = root / f"symbol={symbol_upper}"
+            files = [folder / f"year={year}.parquet" for year in _iter_years(start_ts, end_ts)]
+        for file in files:
+            if not file.is_file():
                 continue
 
-            raw = self._read_file(year_file)
+            raw = self._read_file(file, ticker=symbol_upper if monthly else None)
             if raw.empty:
                 continue
 
@@ -250,16 +271,18 @@ class MarketDataService:
             "granular": (granular_start, granular_end),
         }
 
-    def _read_file(self, file_path: Path) -> pd.DataFrame:
-        cache_key = str(file_path.resolve())
+    def _read_file(self, file_path: Path, *, ticker: str | None = None) -> pd.DataFrame:
+        cache_key = (str(file_path.resolve()), ticker)
         cached = self._file_cache.get(cache_key)
         if cached is not None:
             return cached.copy()
 
         try:
-            frame = pd.read_parquet(file_path)
+            filters = [("ticker", "==", ticker)] if ticker else None
+            frame = pd.read_parquet(file_path, filters=filters)
         except Exception:
-            frame = pd.DataFrame()
+            self._warn(f"Could not read chart prices from {file_path.name}.")
+            return pd.DataFrame()
 
         self._file_cache[cache_key] = frame
         while len(self._file_cache) > self.max_cache_files:

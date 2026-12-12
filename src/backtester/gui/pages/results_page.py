@@ -7,11 +7,12 @@ from typing import Any
 
 import plotly.graph_objects as go
 import yaml
-from nicegui import events, ui
+from nicegui import ui
 
 from backtester.gui.components.metrics_cards import MetricsCards
 from backtester.gui.components.progress import PipelineProgress
 from backtester.gui.components.trade_inspection import TradeInspectionPanel
+from backtester.gui.components.trade_journal import TradeJournal, trade_row_id
 from backtester.gui.services.backtest_service import BacktestService
 from backtester.gui.state import AppState
 
@@ -36,18 +37,6 @@ def _fmt_number(value: Any, precision: int = 2) -> str:
     return f"{number:,.{precision}f}"
 
 
-def _fmt_percent(value: Any, precision: int = 2) -> str:
-    number = _safe_float(value, 0.0)
-    return f"{number * 100:.{precision}f}%"
-
-
-def trade_row_id(trade: dict[str, Any], index: int) -> str:
-    raw = trade.get("trade_id")
-    if raw in (None, ""):
-        return f"trade_{index}"
-    return str(raw)
-
-
 def pick_selected_trade_id(trades: list[dict[str, Any]], preferred_trade_id: str | None) -> str | None:
     if not trades:
         return None
@@ -64,23 +53,6 @@ def get_trade_by_row_id(trades: list[dict[str, Any]], row_id: str | None) -> dic
         if trade_row_id(trade, idx) == row_id:
             return trade
     return None
-
-
-def _prepare_trade_rows(trades: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for idx, trade in enumerate(trades):
-        row = dict(trade)
-        row_id = trade_row_id(trade, idx)
-        row["_trade_row_id"] = row_id
-        if row.get("trade_id") in (None, ""):
-            row["trade_id"] = row_id
-        row["entry_price"] = _fmt_number(trade.get("entry_price"))
-        row["exit_price"] = _fmt_number(trade.get("exit_price"))
-        row["pnl_net"] = _fmt_number(trade.get("pnl_net"))
-        row["return_pct"] = _fmt_percent(trade.get("return_pct"))
-        rows.append(row)
-    return rows
-
 
 
 def _year_from_day(value: Any) -> str:
@@ -116,8 +88,10 @@ def _prepare_setup_decision_rows(decisions: list[dict[str, Any]]) -> list[dict[s
         row["final_reason_label"] = str(row.get("final_reason_label", ""))
         row["final_reason_group"] = str(row.get("final_reason_group", ""))
         row["final_reason_message"] = str(row.get("final_reason_message", ""))
-        if row.get("linked_trade_ids"):
-            row["linked_trade_id"] = ", ".join(row["linked_trade_ids"])
+        linked = row.get("linked_trade_ids") or row.get("linked_trade_id")
+        ids = linked if isinstance(linked, list) else [linked]
+        row["linked_trade_ids"] = [str(value) for value in ids if value not in (None, "")]
+        row["linked_trade_id"] = ", ".join(row["linked_trade_ids"])
         linked_pnl = row.get("linked_trade_pnl_net")
         row["linked_trade_pnl_net"] = "" if linked_pnl in (None, "") else _fmt_number(linked_pnl)
         rows.append(row)
@@ -223,12 +197,33 @@ def filter_scanner_rejection_rows(
 
 def _execution_tables(artifacts: dict[str, Any]) -> None:
     for key, label, fields in (
-        ("fills", "Executions", (
-            "symbol", "order_id", "order_event_id", "fill_ts_utc", "side", "qty", "fill_price", "fee", "slippage",
-        )),
-        ("open_lots", "Open lots", (
-            "symbol", "entry_order_id", "entry_order_event_id", "entry_price", "remaining_qty", "remaining_entry_fee",
-        )),
+        (
+            "fills",
+            "Executions",
+            (
+                "symbol",
+                "order_id",
+                "order_event_id",
+                "fill_ts_utc",
+                "side",
+                "qty",
+                "fill_price",
+                "fee",
+                "slippage",
+            ),
+        ),
+        (
+            "open_lots",
+            "Open lots",
+            (
+                "symbol",
+                "entry_order_id",
+                "entry_order_event_id",
+                "entry_price",
+                "remaining_qty",
+                "remaining_entry_fee",
+            ),
+        ),
     ):
         rows = artifacts.get(key)
         if isinstance(rows, list) and rows:
@@ -244,28 +239,47 @@ def _execution_tables(artifacts: dict[str, Any]) -> None:
 def render_results_page(state: AppState, backtest_service: BacktestService) -> None:
     job_id_hint = _query_param("job_id")
     run_id_hint = _query_param("run_id")
-    page_state: dict[str, Any] = {"selected_trade_id": None}
 
-    with ui.column().classes("w-full max-w-[1200px] mx-auto gap-4 p-4"):
-        ui.label("Results").classes("text-3xl font-bold")
-        ui.label("Inspect metrics, equity curve, fills, and pipeline stage outcomes.").classes("text-slate-500")
+    ui.add_css("""
+        .bt-journal tbody tr { cursor: pointer }
+        .bt-journal .bt-profit { color: #047857 }
+        .bt-journal .bt-loss { color: #be123c }
+        body.body--dark .bt-journal .bt-profit { color: #6ee7b7 }
+        body.body--dark .bt-journal .bt-loss { color: #fda4af }
+    """)
 
-        run_select = ui.select(label="Run", options={}).classes("min-w-[420px]")
-        quality_container = ui.column().classes("w-full")
-        metrics_cards = MetricsCards()
-        progress = PipelineProgress()
-        chart_container = ui.column().classes("w-full")
-        trades_container = ui.column().classes("w-full")
-        setup_decisions_container = ui.column().classes("w-full")
-        inspection_panel = TradeInspectionPanel()
-        details_container = ui.column().classes("w-full")
+    with ui.column().classes("w-full max-w-[1200px] mx-auto gap-3 p-3"):
+        with ui.row().classes("w-full items-center justify-between gap-3"):
+            ui.label("Results").classes("text-3xl font-bold")
+            run_select = (
+                ui.select(label="Run", options={}).props("outlined dense").classes("w-full sm:w-[460px] min-w-0")
+            )
+        quality_container = ui.column().classes("w-full gap-1")
+        with (
+            ui.tabs(value="details" if job_id_hint else "overview")
+            .props("no-caps align=left indicator-color=primary")
+            .classes("w-full") as tabs
+        ):
+            ui.tab("overview", "Overview", icon="show_chart").props("inline-label")
+            ui.tab("journal", "Trade journal", icon="receipt_long").props("inline-label")
+            ui.tab("setups", "Setup decisions", icon="fact_check").props("inline-label")
+            ui.tab("details", "Run details", icon="tune").props("inline-label")
+        with ui.column().classes("w-full gap-4").bind_visibility_from(tabs, "value", value="overview"):
+            metrics_cards = MetricsCards()
+            chart_container = ui.column().classes("w-full")
+        with ui.column().classes("w-full gap-3").bind_visibility_from(tabs, "value", value="journal"):
+            trades_container = ui.column().classes("w-full gap-3")
+            inspection_panel = TradeInspectionPanel()
+            execution_container = ui.column().classes("w-full")
+        setup_decisions_container = ui.column().classes("w-full").bind_visibility_from(tabs, "value", value="setups")
+        with ui.column().classes("w-full").bind_visibility_from(tabs, "value", value="details"):
+            progress = PipelineProgress()
+            details_container = ui.column().classes("w-full")
 
         def refresh_run_options() -> dict[str, str]:
             runs = backtest_service.list_runs(limit=300)
             options = {
-                str(item.id): f"#{item.id} {item.run_name} ({item.status})"
-                for item in runs
-                if item.id is not None
+                str(item.id): f"#{item.id} {item.run_name} ({item.status})" for item in runs if item.id is not None
             }
             run_select.options = options
             run_select.update()
@@ -282,15 +296,17 @@ def render_results_page(state: AppState, backtest_service: BacktestService) -> N
             metrics = dict(artifacts.get("metrics") or summary.metrics or {})
             quality_container.clear()
             quality = metrics.get("quality_status", "unverified")
-            with quality_container, ui.card().classes("w-full"):
-                ui.label(f"Run {summary.status} · Quality {quality}").classes("text-lg font-semibold")
+            with quality_container:
+                with ui.row().classes("w-full gap-2 items-center"):
+                    ui.badge(f"Run {summary.status}", color="positive" if summary.status == "ok" else "grey")
+                    ui.label(f"Quality {quality}").classes("text-sm font-semibold")
+                    if quality == "unverified":
+                        ui.label("Historical report without verification. Excluded from comparison.")
                 if summary.error:
                     ui.label(summary.error).classes("text-red-600")
                 for reason in metrics.get("quality_reasons", []):
                     if reason != summary.error:
-                        ui.label(reason)
-                if quality == "unverified":
-                    ui.label("Historical report without verification. Excluded from comparison.")
+                        ui.label(reason).classes("text-sm text-slate-500")
             trades = artifacts.get("trades", [])
             if not isinstance(trades, list):
                 trades = []
@@ -342,55 +358,32 @@ def render_results_page(state: AppState, backtest_service: BacktestService) -> N
                     ui.label("No equity curve data found for this run.")
 
             trades_container.clear()
-            inspection_panel.set_context(run_config, trades)
-            with trades_container, ui.card().classes("w-full"):
-                _execution_tables(artifacts)
-                ui.label(f"Matched lots ({len(trades)})").classes("text-lg font-semibold")
+            journal = None
+            with trades_container:
                 if trades:
-                    rows = _prepare_trade_rows(trades)
-                    rows_by_id = {str(row["_trade_row_id"]): row for row in rows}
-
-                    def on_trade_select(e: events.TableSelectionEventArguments) -> None:
-                        selected_row = e.selection[0] if e.selection else None
-                        selected_id = str((selected_row or {}).get("_trade_row_id") or "").strip() or None
-                        page_state["selected_trade_id"] = selected_id
-                        inspection_panel.set_active_trade(get_trade_by_row_id(trades, selected_id))
-
-                    table = ui.table(
-                        columns=[
-                            {"name": "trade_id", "label": "Trade ID", "field": "trade_id"},
-                            {"name": "entry_order_id", "label": "Entry order", "field": "entry_order_id"},
-                            {"name": "exit_order_id", "label": "Exit order", "field": "exit_order_id"},
-                            {"name": "qty", "label": "Shares", "field": "qty"},
-                            {"name": "symbol", "label": "Symbol", "field": "symbol"},
-                            {"name": "setup_type", "label": "Setup", "field": "setup_type"},
-                            {"name": "entry_fill_ts_utc", "label": "Entry TS", "field": "entry_fill_ts_utc"},
-                            {"name": "entry_price", "label": "Entry", "field": "entry_price"},
-                            {"name": "exit_fill_ts_utc", "label": "Exit TS", "field": "exit_fill_ts_utc"},
-                            {"name": "exit_price", "label": "Exit", "field": "exit_price"},
-                            {"name": "pnl_net", "label": "PnL Net", "field": "pnl_net"},
-                            {"name": "return_pct", "label": "Return", "field": "return_pct"},
-                            {"name": "exit_reason", "label": "Exit Reason", "field": "exit_reason"},
-                        ],
-                        rows=rows,
-                        row_key="_trade_row_id",
-                        pagination=20,
-                        selection="single",
-                        on_select=on_trade_select,
-                    ).classes("w-full")
-
-                    selected_id = pick_selected_trade_id(trades, page_state.get("selected_trade_id"))
-                    page_state["selected_trade_id"] = selected_id
-                    if selected_id is not None:
-                        selected_trade = get_trade_by_row_id(trades, selected_id)
-                        inspection_panel.set_active_trade(selected_trade)
-                        selected_row = rows_by_id.get(selected_id)
-                        if selected_row is not None:
-                            table.selected = [selected_row]
-                            table.update()
+                    inspection_panel.set_context(run_config)
+                    journal = TradeJournal(run_id, trades, inspection_panel.set_active_trade)
                 else:
                     inspection_panel.set_active_trade(None)
-                    ui.label("No trades found.")
+                    ui.label("No matched lots for this run.")
+            execution_container.clear()
+            with execution_container:
+                _execution_tables(artifacts)
+
+            def show_setup_lots(event) -> None:
+                if journal is None:
+                    ui.notify("No matched lots for this run.", type="info")
+                    return
+                key = str(event.args)
+                decision = next((row for row in setup_decisions if row["_decision_row_id"] == key), None)
+                if not decision:
+                    return
+                linked = set(decision["linked_trade_ids"])
+                if not any(row["trade_id"] in linked for row in journal.rows):
+                    ui.notify("This setup has no linked closed lots.", type="info")
+                    return
+                journal.reset(linked)
+                tabs.value = "journal"
 
             setup_decisions_container.clear()
             with setup_decisions_container, ui.card().classes("w-full"):
@@ -474,6 +467,17 @@ def render_results_page(state: AppState, backtest_service: BacktestService) -> N
                             row_key="_decision_row_id",
                             pagination=20,
                         ).classes("w-full")
+
+                    taken_table.add_slot(
+                        "body-cell-linked_trade_id",
+                        """
+                        <q-td :props="props">
+                            <q-btn v-if="props.value" flat dense no-caps color="primary" icon-right="open_in_new"
+                                   :label="props.value" @click="$parent.$emit('inspect', props.row._decision_row_id)" />
+                            <span v-else>—</span>
+                        </q-td>""",
+                    )
+                    taken_table.on("inspect", show_setup_lots)
 
                     with ui.expansion("Not Taken Setups", icon="cancel").classes("w-full"):
                         rejected_table = ui.table(
@@ -594,6 +598,10 @@ def render_results_page(state: AppState, backtest_service: BacktestService) -> N
         elif options:
             selected_id = int(next(iter(options.keys())))
 
+        if not options and not job_id_hint:
+            with quality_container:
+                ui.label("No saved runs yet. Start a backtest in Design to see its results here.")
+                ui.button("Open Design", icon="tune", on_click=lambda: ui.navigate.to("/")).props("outline no-caps")
         if selected_id is not None and str(selected_id) in options:
             run_select.value = str(selected_id)
             render_artifacts(selected_id)

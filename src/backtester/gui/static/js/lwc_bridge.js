@@ -1,5 +1,5 @@
 (function () {
-  const BRIDGE_VERSION = '20260225a';
+  const BRIDGE_VERSION = '20261212a';
   if (window.BacktesterLWC && window.BacktesterLWC.__version === BRIDGE_VERSION) {
     return;
   }
@@ -31,7 +31,7 @@
       secondsVisible: false,
       rightOffset: 6,
       barSpacing: 8,
-      minBarSpacing: 4,
+      minBarSpacing: 0.01,
     },
     handleScroll: {
       mouseWheel: true,
@@ -340,6 +340,23 @@
     }
   }
 
+  function fitTrade(state) {
+    if (!state.needsFit || !state.container.clientWidth || !state.bars.length) {
+      return;
+    }
+    state.needsFit = false;
+    const scale = state.chart.timeScale();
+    const marker = state.markers.length === 1 ? state.markers[0] : null;
+    if (marker && Number.isFinite(marker.logical)) {
+      // Keep a single execution in view even when the session has hundreds of bars.
+      const radius = Math.max(15, Math.floor(state.container.clientWidth / 14));
+      const from = clamp(marker.logical - radius, -2, Math.max(-2, state.bars.length - 2 * radius + 2));
+      scale.setVisibleLogicalRange({ from, to: Math.min(state.bars.length + 2, from + 2 * radius) });
+    } else {
+      scale.fitContent();
+    }
+  }
+
   function ensure(containerId, options = {}) {
     const key = String(containerId);
     let state = registry.get(key);
@@ -388,9 +405,8 @@
     const hud = createHud(container);
 
     const resizeObserver = new ResizeObserver(() => {
-      const width = Math.max(200, Math.floor(container.clientWidth || 200));
-      const height = Math.max(200, Math.floor(container.clientHeight || 200));
-      chart.resize(width, height);
+      // The journal can receive its first payload while the Overview tab is visible.
+      fitTrade(state);
       drawMarkers(state);
     });
     resizeObserver.observe(container);
@@ -407,6 +423,7 @@
       messageElement: hud.message,
       markerLayer: hud.markerLayer,
       nativeMarkers: null,
+      needsFit: false,
       lineSeries: {},
       redrawTimer: null,
     };
@@ -506,8 +523,9 @@
       }
     }
 
+    state.needsFit = true;
+    fitTrade(state);
     drawMarkers(state);
-    state.chart.timeScale().fitContent();
   }
 
   function clear(payload) {

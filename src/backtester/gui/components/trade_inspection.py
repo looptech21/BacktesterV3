@@ -72,7 +72,7 @@ class TradeInspectionPanel:
         self.market_data = market_data_service or MarketDataService()
 
         self._run_config: dict[str, Any] = {}
-        self._trades_by_id: dict[str, dict[str, Any]] = {}
+        self._run_base: Path | None = None
         self._active_trade: dict[str, Any] | None = None
 
         self._source_roots: list[Path] = []
@@ -82,75 +82,68 @@ class TradeInspectionPanel:
         self._execution_timeframe: str | None = None
 
         self.root = ui.column().classes("w-full gap-3")
+        self.root.set_visibility(False)
         with self.root:
             with ui.card().classes("w-full"):
                 with ui.row().classes("w-full items-center gap-3"):
                     ui.label("Trade Inspection").classes("text-lg font-semibold")
                     self._trade_label = ui.label("Select a trade in the table to inspect.").classes("text-slate-500")
 
-                with ui.grid(columns=4).classes("w-full gap-3 mt-2"):
-                    self._source_select = ui.select(
-                        label="Data Source",
-                        options={},
-                        on_change=lambda _: self._on_source_changed(),
-                    )
-                    self._session_select = ui.select(
-                        label="Session",
-                        options={},
-                        on_change=lambda _: self._on_session_changed(),
-                    )
-                    self._daily_tf_select = ui.select(
-                        label="Daily Timeframe",
-                        options={},
-                        on_change=lambda _: self._on_daily_timeframe_changed(),
-                    )
-                    self._execution_tf_select = ui.select(
-                        label="Execution Timeframe",
-                        options={},
-                        on_change=lambda _: self._on_execution_timeframe_changed(),
-                    )
+                with ui.element("div").classes("w-full grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3"):
+                    self._source_select = ui.select(label="Data source", options={}).classes("lg:col-span-2 min-w-0")
+                    self._session_select = ui.select(label="Session", options={})
+                    self._daily_tf_select = ui.select(label="Context timeframe", options={})
+                    self._execution_tf_select = ui.select(label="Execution timeframe", options={})
+                    # Only browser events should override defaults while a run is loading.
+                    self._source_select.on("update:model-value", self._on_source_changed)
+                    self._session_select.on("update:model-value", self._on_session_changed)
+                    self._daily_tf_select.on("update:model-value", self._on_daily_timeframe_changed)
+                    self._execution_tf_select.on("update:model-value", self._on_execution_timeframe_changed)
 
                 with ui.row().classes("w-full items-center gap-4 mt-1"):
-                    ui.label("MA Overlays:").classes("text-sm text-slate-500")
+                    ui.label("Context moving averages (bars)").classes("text-sm text-slate-500")
                     self._ma10_switch = ui.switch(
-                        "10-day",
+                        "10",
                         value=True,
                         on_change=lambda _: self._render_charts(),
                     ).props("dense")
                     self._ma20_switch = ui.switch(
-                        "20-day",
+                        "20",
                         value=True,
                         on_change=lambda _: self._render_charts(),
                     ).props("dense")
                     self._ma50_switch = ui.switch(
-                        "50-day",
+                        "50",
                         value=False,
                         on_change=lambda _: self._render_charts(),
                     ).props("dense")
 
+                    ui.label("Chart times in UTC").classes("text-sm text-slate-500")
                 self._status_label = ui.label("").classes("text-sm text-slate-500")
 
             with ui.card().classes("w-full"):
-                ui.label("Chart A: Daily Context").classes("text-sm uppercase tracking-wide text-slate-500")
+                ui.label("Price context").classes("text-sm uppercase tracking-wide text-slate-500")
                 self._daily_chart = LightweightCandleChart(height=420)
 
             self._execution_grid = ui.element("div").classes("w-full grid grid-cols-1 xl:grid-cols-2 gap-3")
             with self._execution_grid:
                 with ui.card().classes("w-full"):
-                    ui.label("Chart B: Entry Execution").classes("text-sm uppercase tracking-wide text-slate-500")
+                    ui.label("Entry execution").classes("text-sm uppercase tracking-wide text-slate-500")
                     self._entry_chart = LightweightCandleChart(height=360)
                 with ui.card().classes("w-full"):
-                    ui.label("Chart C: Exit Execution").classes("text-sm uppercase tracking-wide text-slate-500")
+                    ui.label("Exit execution").classes("text-sm uppercase tracking-wide text-slate-500")
                     self._exit_chart = LightweightCandleChart(height=360)
 
-    def set_context(self, run_config: dict[str, Any], trades: list[dict[str, Any]]) -> None:
+    def set_context(self, run_config: dict[str, Any]) -> None:
+        """Start a new run with its own feed. The journal owns lot selection."""
+        self.set_active_trade(None)
         self._run_config = run_config or {}
-        self._trades_by_id = {str(trade.get("trade_id") or idx): trade for idx, trade in enumerate(trades)}
+        self._execution_timeframe = None
+        self._daily_timeframe = None
 
         run_parquet_root = _run_parquet_root(self._run_config)
-        split_mode, split_events_file, split_adjust_volume, split_end_date, split_timezone = _run_split_adjustment_params(
-            self._run_config
-        )
+        adjustment = _run_split_adjustment_params(self._run_config)
+        split_mode, split_events_file, split_adjust_volume, split_end_date, split_timezone = adjustment
         self.market_data.configure_split_adjustment(
             mode=split_mode,
             split_events_file=split_events_file,
@@ -161,32 +154,19 @@ class TradeInspectionPanel:
         self._source_roots = _discover_source_roots(run_parquet_root)
         self._refresh_source_options(run_parquet_root)
 
-        if self._active_trade is not None:
-            trade_id = str(self._active_trade.get("trade_id") or "")
-            self._active_trade = self._trades_by_id.get(trade_id)
-
-        if self._active_trade is None and trades:
-            self._active_trade = trades[0]
-
-        self._render_charts()
-
     def set_active_trade(self, trade: dict[str, Any] | None) -> None:
         self._active_trade = trade
+        self.root.set_visibility(trade is not None)
         self._render_charts()
 
     def _refresh_source_options(self, run_parquet_root: Path | None) -> None:
         options = {str(root): str(root) for root in self._source_roots}
         self._source_select.options = options
 
-        current = str(self._source_select.value or "").strip()
-        preferred_base = _find_parquet_base(run_parquet_root) if run_parquet_root else None
-
-        selected_base: Path | None = None
-        if current and current in options:
-            selected_base = Path(current)
-        elif preferred_base is not None and str(preferred_base) in options:
-            selected_base = preferred_base
-        elif self._source_roots:
+        base = _find_parquet_base(run_parquet_root)
+        self._run_base = base.resolve() if base else None
+        selected_base = next((root for root in self._source_roots if root == self._run_base), None)
+        if selected_base is None and run_parquet_root is None and self._source_roots:
             selected_base = self._source_roots[0]
 
         if selected_base is None:
@@ -225,10 +205,7 @@ class TradeInspectionPanel:
             self._execution_tf_select.update()
             return
 
-        previous_session = str(self._session_select.value or "")
-        if previous_session in sessions:
-            self._session = previous_session
-        elif preferred_session in sessions:
+        if preferred_session in sessions:
             self._session = preferred_session
         elif "full" in sessions:
             self._session = "full"
@@ -252,11 +229,11 @@ class TradeInspectionPanel:
 
         self._daily_timeframe = _pick_daily_timeframe(
             all_timeframes,
-            preferred=self._daily_timeframe or preferred_timeframe,
+            preferred=self._daily_timeframe,
         )
         self._execution_timeframe = _pick_execution_timeframe(
             execution_timeframes,
-            preferred=self._execution_timeframe or preferred_timeframe,
+            preferred=preferred_timeframe or self._execution_timeframe,
         )
 
         all_options = {tf: tf for tf in all_timeframes}
@@ -361,16 +338,19 @@ class TradeInspectionPanel:
             self._exit_chart.clear("Select a trade to render exit execution.")
             return
 
+        symbol = str(self._active_trade.get("symbol") or "").upper().strip()
+        trade_id = str(self._active_trade.get("trade_id") or "—")
+        self._trade_label.text = f"{trade_id} · {symbol}"
         if not self._session or not self._daily_timeframe or not self._execution_timeframe:
-            self._status_label.text = "No prepared market data catalog available for trade inspection."
+            self._status_label.text = (
+                "Original data unavailable or in an unsupported format. "
+                "Select a local source to view alternative prices."
+            )
             self._daily_chart.clear("No session/timeframe data found.")
             self._entry_chart.clear("No session/timeframe data found.")
             self._exit_chart.clear("No session/timeframe data found.")
             return
 
-        symbol = str(self._active_trade.get("symbol") or "").upper().strip()
-        trade_id = str(self._active_trade.get("trade_id") or "-")
-        self._trade_label.text = f"{trade_id} · {symbol}"
         self.market_data.clear_runtime_warnings()
 
         windows = self.market_data.make_trade_windows(
@@ -378,26 +358,29 @@ class TradeInspectionPanel:
             self._active_trade.get("exit_fill_ts_utc"),
         )
         markers, warnings = extract_trade_markers(self._active_trade)
+        if self.market_data.parquet_base != self._run_base:
+            warnings.append("The selected data source could not be verified against this run.")
         entry_marker = _first_marker(markers, "Entry")
         exit_marker = _first_marker(markers, "Exit")
 
         daily_title = f"{symbol} · {self._session}/{self._daily_timeframe}"
+        # A multi-month window of minute bars can drop the actual entry when capped.
+        start, end = windows["daily" if self._daily_timeframe == DAILY_DEFAULT else "granular"]
         daily_bars = self.market_data.load_bars(
             symbol,
             self._session,
             self._daily_timeframe,
-            windows["daily"][0],
-            windows["daily"][1],
+            start,
+            end,
         )
 
-        # Load extended daily history for MA warmup so MA values match the strategy
-        warmup_start = windows["daily"][0] - timedelta(days=MA_WARMUP_CALENDAR_DAYS)
+        warmup_days = MA_WARMUP_CALENDAR_DAYS if self._daily_timeframe == DAILY_DEFAULT else 12
         daily_bars_extended = self.market_data.load_bars(
             symbol,
             self._session,
             self._daily_timeframe,
-            warmup_start,
-            windows["daily"][1],
+            start - timedelta(days=warmup_days),
+            end,
         )
 
         entry_title = f"{symbol} · Entry · {self._session}/{self._execution_timeframe}"
@@ -429,7 +412,7 @@ class TradeInspectionPanel:
         entry_bars, entry_capped = _cap_bars(entry_bars, BAR_LIMIT)
         exit_bars, exit_capped = _cap_bars(exit_bars, BAR_LIMIT)
         if daily_capped:
-            warnings.append(f"Daily chart capped to {BAR_LIMIT:,} bars")
+            warnings.append(f"Context chart capped to {BAR_LIMIT:,} bars")
         if entry_capped:
             warnings.append(f"Entry chart capped to {BAR_LIMIT:,} bars")
         if exit_capped:
@@ -575,9 +558,7 @@ def _run_parquet_root(run_config: dict[str, Any]) -> Path | None:
         return None
 
 
-def _run_split_adjustment_params(
-    run_config: dict[str, Any]
-) -> tuple[str, Path | None, bool, date | None, str]:
+def _run_split_adjustment_params(run_config: dict[str, Any]) -> tuple[str, Path | None, bool, date | None, str]:
     data = run_config.get("data") or {}
     period = run_config.get("period") or {}
 
@@ -627,6 +608,8 @@ def _find_parquet_base(path: Path | None) -> Path | None:
         return None
 
     current = Path(path)
+    if current.name.startswith("timeframe=") and current.parent.name.startswith("session="):
+        return current.parent.parent
     if current.name in TIMEFRAME_ORDER and current.parent.name == "bars":
         return current.parent
     if current.name == "bars":
@@ -639,6 +622,8 @@ def _find_parquet_base(path: Path | None) -> Path | None:
 
 
 def _session_timeframe_from_path(path: Path) -> tuple[str | None, str | None]:
+    if path.name.startswith("timeframe=") and path.parent.name.startswith("session="):
+        return path.parent.name.removeprefix("session="), path.name.removeprefix("timeframe=")
     if path.name in TIMEFRAME_ORDER:
         return "full", path.name
     return None, None

@@ -24,7 +24,7 @@ class _GuiContext:
 
 _CTX: _GuiContext | None = None
 _STATIC_MOUNTED = False
-_ASSET_VERSION = "20260225a"
+_ASSET_VERSION = "20261212a"
 _THEME_PREF_KEY = "theme_dark"
 
 

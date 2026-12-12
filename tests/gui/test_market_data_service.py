@@ -361,3 +361,28 @@ def test_selected_minutes_without_extended_flags_on_short_day(tmp_path):
     end = datetime(2025, 7, 4, tzinfo=UTC)
     for session, expected in [("full", 4), ("premarket", 1), ("rth", 2), ("postmarket", 1)]:
         assert len(service.load_bars("QBTS", session, "1m", start, end)) == expected
+
+
+def test_historical_month_files_preserve_session_symbol_and_window(tmp_path):
+    base = tmp_path / "parquet"
+    rth = base / "session=rth" / "timeframe=1m"
+    full = base / "session=full" / "timeframe=1m"
+    bar = dict(open=10, high=20, low=9, close=11, volume=120)
+    dec = dict(bar, timestamp="2023-12-29T15:30:00Z", ticker="AAPL")
+    jan = dict(bar, timestamp="2024-01-02T15:30:00Z", ticker="AAPL", close=12)
+    _write_year(rth / "ohlcv_2023-12.parquet", [dec, dict(dec, ticker="TSLA", close=13)])
+    _write_year(rth / "ohlcv_2024-01.parquet", [jan, dict(jan, timestamp="2024-01-03T15:30:00Z")])
+    _write_year(full / "ohlcv_2024-01.parquet", [dict(jan, close=14)])
+    _write_year(
+        base / "session=rth" / "timeframe=1d" / "ohlcv_2024-01.parquet",
+        [dict(bar, ticker="AAPL", trading_day_est=date(2024, 1, 2))],
+    )
+    service = MarketDataService(parquet_base=base)
+    assert service.discover_catalog() == {"rth": ["1m", "1d"], "full": ["1m"]}
+    start = datetime(2023, 12, 29, tzinfo=UTC)
+    end = datetime(2024, 1, 2, 22, tzinfo=UTC)
+    assert service.load_bars("AAPL", "rth", "1m", start, end)["close"].tolist() == [11, 12]
+    assert service.load_bars("TSLA", "rth", "1m", start, end)["close"].tolist() == [13]
+    assert service.load_bars("AAPL", "full", "1m", start, end)["close"].tolist() == [14]
+    assert service.load_bars("AAPL", "rth", "1d", start, end)["close"].tolist() == [11]
+    assert service.load_bars("AAPL", "full", "1d", start, end).empty
