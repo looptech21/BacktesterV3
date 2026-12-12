@@ -4,6 +4,8 @@ import argparse
 import json
 from pathlib import Path
 
+import pyarrow.parquet as pq
+
 from backtester.config import RunConfig
 from backtester.engine.lean_runner import run_lean_docker
 from backtester.engine.runner import run_pipeline
@@ -34,6 +36,9 @@ def main() -> None:
         source = config.data.parquet_root / f"symbol={symbol}" / "year=2024.parquet"
         if not source.is_file():
             raise SystemExit(f"Missing source: {source}")
+        premarket = FROZEN_DATASET_ROOT / "features_premarket" / f"symbol={symbol}" / "year=2024.parquet"
+        if not pq.read_metadata(premarket).num_rows:
+            raise SystemExit(f"Empty premarket data: {premarket}")
 
     if args.prepare_only:
         from backtester.engine.data_converter import convert_parquet_to_lean
@@ -61,12 +66,22 @@ def main() -> None:
     if not isinstance(fills, list):
         raise SystemExit("Invalid LEAN fill output")
     debug = json.loads((result.run_dir / "lean_runtime_debug.json").read_text(encoding="utf-8"))
-    if not debug.get("daily_bars"):
-        raise SystemExit("LEAN did not process daily bars")
-    for source in ("indicator", "premarket"):
-        loaded = debug.get(f"precomputed_{source}_symbols_loaded")
-        if loaded != len(config.resolved_tickers()) or debug.get(f"precomputed_{source}_load_errors"):
-            raise SystemExit(f"Incomplete {source} data for the smoke universe. See lean_runtime_debug.json")
+    history = json.loads((result.run_dir / "lean_daily_history_stats.json").read_text(encoding="utf-8"))
+    for symbol in config.resolved_tickers():
+        if history.get(symbol, {}).get("rows") != 22:
+            raise SystemExit(f"Expected 22 May 2024 sessions for {symbol}")
+    if debug.get("precomputed_indicator_hits") != 66 or debug.get("precomputed_indicator_load_errors"):
+        raise SystemExit("Incomplete daily indicators. See lean_runtime_debug.json")
+    # Premarket rows are requested only when evaluating an Episodic Pivot candidate.
+    if debug.get("precomputed_premarket_load_errors") or debug.get("precomputed_premarket_misses"):
+        raise SystemExit("Missing requested premarket data. See lean_runtime_debug.json")
+    print(f"Premarket lookups served: {debug['precomputed_premarket_hits']}")
+    for failures in result.run_dir.glob("failed-data-requests-*.txt"):
+        missing = failures.read_text(encoding="utf-8").splitlines()
+        if any(name.endswith("_trade.zip") for name in missing):
+            raise SystemExit(f"Missing trade bars. See {failures}")
+        if missing:
+            print(f"Warning: {len(missing)} other data requests failed. See {failures}")
     print(f"LEAN processed {debug['daily_bars']} daily bars and produced {len(fills)} fills.")
 
 
