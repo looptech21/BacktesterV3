@@ -57,10 +57,12 @@ checks. Keep lint cleanups scoped to the task.
   with the project interpreter to verify local conversion. Run
   `python scripts/smoke_lean.py` for the Docker test before wider sweeps.
   It uses AAPL, NVDA and TSLA for May 2024 at five-minute resolution.
-  Results go to `outputs/smoke`. A prepared config or a skipped stage
+  Results go to `outputs/validation`. A prepared config or a skipped stage
   cannot establish successful LEAN execution.
-- Check all five stages, the raw fills, daily bars and precomputed data
-  counters. A zero-fill smoke run can demonstrate data ingestion only.
+- Check all five stages, raw fills, order journals and daily bars. Prepared
+  daily indicators include after-hours data and must have zero hits in the
+  regular-close scan. A zero-fill run demonstrates ingestion only. The fixed
+  minute examples and validation commands are in [Sanierungsstand](Docs/Sanierungsstand.md).
   For matching or cost changes, additionally check a run with partial exits
   using `python -I -B scripts/check_run_fees.py <run_dir>` and a synthetic
   split exit. Record the image digest, code revision, data horizon and
@@ -75,8 +77,9 @@ checks. Keep lint cleanups scoped to the task.
   evidence that later data cannot change an earlier decision.
 - For reporting changes reconcile fills, closed lots, open positions and
   net PnL. Check the configured period against the first and last trade.
-  Current CAGR and Sharpe use the trade interval. Flag its effect on
-  comparisons and on the Trader Score before drawing conclusions.
+  Use dated portfolio marks for the configured period. The historical
+  Trader Score is disabled in Compare. Report any missing marks and reject
+  comparisons without matching evidence and independent validation.
 - For UI changes trace routes from `gui/app.py`. Design handles both single
   runs and sweeps. Test saved configurations and historical runs without
   overwriting the user's database. Use a temporary output root for checks.

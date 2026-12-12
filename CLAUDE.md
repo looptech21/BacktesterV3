@@ -11,7 +11,7 @@ BacktesterV3 is a systematic backtesting platform with:
 - QuantConnect LEAN (Docker) as the execution engine
 - NiceGUI as the web shell
 - Parameter sweep with visual dimension editor and sequential execution
-- Multi-run comparison with trader score ranking and equity curve overlay
+- Comparison by individual portfolio metrics with quality and coverage checks
 
 Core strategies:
 - Common Breakout
@@ -140,7 +140,9 @@ Resulting LEAN config path:
 
 Start with `run_config.json` and `run_manifest.json` in the run directory.
 An early error or skip may leave no trades or metrics. For completed runs
-compare `lean_fills_raw.json`, `trades.json` and `metrics_summary.json`.
+compare `data_quality.json`, `lean_order_events_raw.json`, `lean_order_intents.json`,
+`lean_fills_raw.json`, `open_lots.json`, `trades.json` and `metrics_summary.json`.
+The manifest records the execution identity separately from the experiment ID.
 Inspect `lean_runner.log` and `lean_runtime_debug.json` for execution evidence.
 
 ## Troubleshooting
@@ -176,10 +178,11 @@ Check the active project interpreter and its dependencies as described in AGENTS
 - `tests/test_comparison.py`
   - trader score computation, clamping, zero-trade penalty, run ranking
 
-## Comparison & Trader Score
+## Portfolio comparison
 
-`src/backtester/analysis/comparison.py`:
-- `compute_trader_score(metrics)` combines differently scaled inputs. Its
-  coefficients do not imply percentage contributions. Sharpe has no upper cap.
-- `rank_runs(runs)` — sorted by score descending
-- Used by Compare page for table sorting and default equity overlay selection
+The Compare page uses `compare_runs` in `src/backtester/analysis/comparison.py`.
+The default metric is total return over the configured period. Only verified,
+compatible runs are eligible. Technical validation fixtures remain restricted.
+The historical Trader Score functions support old clients only.
+
+See [rules](Docs/Strategieregeln-v3.md) and [validation](Docs/Sanierungsstand.md).
