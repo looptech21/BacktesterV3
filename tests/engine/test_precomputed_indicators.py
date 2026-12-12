@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -20,6 +20,7 @@ def _make_config(parquet_root: Path, *, ep_gate_mode: str = "precomputed_preferr
             "universe": {"mode": "custom_list", "tickers": ["TSLA"]},
             "setups": {
                 "episodic_pivot": {
+                    "ah_pm_mode": "full",
                     "premarket_gate_source_mode": ep_gate_mode,
                 }
             },
@@ -52,7 +53,7 @@ def _ep_intent(*, min_gap_pct: float = 10.0, min_opening_ratio: float = 3.0) -> 
         experiment_id="exp",
         symbol="TSLA",
         setup_type="episodic_pivot",
-        source_signal_ts_utc=datetime(2024, 1, 2, tzinfo=timezone.utc),
+        source_signal_ts_utc=datetime(2024, 1, 2, tzinfo=UTC),
         trade_day=date(2024, 1, 3),
         breakout_level=None,
         stop_level=95.0,

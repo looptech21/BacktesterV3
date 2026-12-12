@@ -7,16 +7,24 @@ Supports incremental conversion via signature sidecars.
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
+import re
 import zipfile
-from dataclasses import dataclass
-from datetime import date
+import zlib
+from dataclasses import dataclass, field
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
+import numpy as np
 import pandas as pd
 
+from backtester.analysis.sessions import regular_close_minute, us_equity_sessions
+from backtester.engine.selected_minutes import sha256_file
 from backtester.engine.split_adjustments import (
     SplitAdjustmentError,
     apply_backward_split_adjustments,
@@ -28,7 +36,7 @@ from backtester.engine.split_adjustments import (
 )
 from backtester.paths import SPLIT_EVENTS_FILE, is_frozen_dataset_path
 
-CONVERTER_SIGNATURE_VERSION = "split-aware-v3"
+CONVERTER_SIGNATURE_VERSION = "completed-bars-v4"
 SourceLayout = Literal["symbol_year"]
 LeanFeedScope = Literal["full", "rth"]
 
@@ -61,6 +69,18 @@ class ConversionReport:
     rows_adjusted: int = 0
     unreadable_files: int = 0
     unreadable_file_samples: list[str] | None = None
+    quality: dict[str, Any] = field(default_factory=dict)
+
+
+def source_interval_minutes(parquet_root: Path) -> int:
+    """Supported symbol/year folders contain bars labelled by interval start."""
+    name = Path(parquet_root).name.lower().removeprefix("bars_")
+    if name == "1d":
+        raise ValueError("bars/1d is not supported for LEAN minute conversion")
+    minutes = {"1m": 1, "5m": 5, "15m": 15, "1h": 60, "60m": 60}.get(name)
+    if minutes is None:
+        raise ValueError(f"Unknown intraday source interval for {parquet_root}")
+    return minutes
 
 
 def _symbol_year_files(parquet_root: Path, tickers: set[str], start: date, end: date) -> list[Path]:
@@ -103,7 +123,7 @@ def _normalize_source_frame(df: pd.DataFrame) -> pd.DataFrame:
 
     required = {"timestamp", "ticker", "open", "high", "low", "close", "volume"}
     if not required.issubset(set(frame.columns)):
-        return pd.DataFrame()
+        raise ValueError(f"missing columns: {sorted(required.difference(frame.columns))}")
 
     keep_cols = ["timestamp", "ticker", "open", "high", "low", "close", "volume"]
     if "is_rth" in frame.columns:
@@ -112,9 +132,7 @@ def _normalize_source_frame(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _lean_zip_path(lean_root: Path, symbol: str, trading_day: date) -> Path:
-    return (
-        lean_root / "equity" / "usa" / "minute" / symbol.lower() / f"{trading_day.strftime('%Y%m%d')}_trade.zip"
-    )
+    return lean_root / "equity" / "usa" / "minute" / symbol.lower() / f"{trading_day.strftime('%Y%m%d')}_trade.zip"
 
 
 def _zip_meta_path(zip_path: Path) -> Path:
@@ -125,105 +143,282 @@ def _lean_member_name(symbol: str, trading_day: date) -> str:
     return f"{trading_day.strftime('%Y%m%d')}_{symbol.lower()}_minute_trade.csv"
 
 
+def is_real_bar_end(lean_data_root: Path, symbol: str, timestamp_utc: datetime) -> bool:
+    """Require the exact close of a row in the isolated exchange-time feed."""
+    if timestamp_utc.tzinfo is None or timestamp_utc.second or timestamp_utc.microsecond:
+        return False
+    local = timestamp_utc.astimezone(ZoneInfo("America/New_York")) - timedelta(minutes=1)
+    expected = str((local.hour * 60 + local.minute) * 60_000).encode() + b","
+    path = _lean_zip_path(lean_data_root, symbol, local.date())
+    if not path.is_file():
+        return False
+    with zipfile.ZipFile(path) as archive:
+        csv_data = archive.read(_lean_member_name(symbol, local.date()))
+    return any(row.startswith(expected) for row in csv_data.splitlines())
+
+
 def _to_lean_csv_bytes(df: pd.DataFrame) -> bytes:
     out = io.StringIO()
     writer = csv.writer(out, lineterminator="\n")
     for row in df.itertuples(index=False):
         ts_est = row.timestamp_est
-        ms_since_midnight = (
-            ((int(ts_est.hour) * 60 + int(ts_est.minute)) * 60 + int(ts_est.second)) * 1000
-            + int(ts_est.microsecond) // 1000
+        ms_since_midnight = ((int(ts_est.hour) * 60 + int(ts_est.minute)) * 60 + int(ts_est.second)) * 1000 + int(
+            ts_est.microsecond
+        ) // 1000
+        writer.writerow(
+            [
+                ms_since_midnight,
+                int(round(float(row.open) * 10000.0)),
+                int(round(float(row.high) * 10000.0)),
+                int(round(float(row.low) * 10000.0)),
+                int(round(float(row.close) * 10000.0)),
+                int(round(float(row.volume))),
+            ]
         )
-        writer.writerow([
-            ms_since_midnight,
-            int(round(float(row.open) * 10000.0)),
-            int(round(float(row.high) * 10000.0)),
-            int(round(float(row.low) * 10000.0)),
-            int(round(float(row.close) * 10000.0)),
-            int(round(float(row.volume))),
-        ])
     return out.getvalue().encode("utf-8")
 
 
-def _source_file_signature(source_file: Path) -> dict[str, Any]:
-    stat = source_file.stat()
-    return {
-        "source_path": str(source_file.resolve()),
-        "source_size": int(stat.st_size),
-        "source_mtime_ns": int(stat.st_mtime_ns),
-    }
-
-
-def _build_group_signature(
-    *,
-    source_signature: dict[str, Any],
-    source_layout: SourceLayout,
-    lean_feed_scope: LeanFeedScope,
-    symbol: str,
-    trading_day: date,
-    timezone: str,
-    rth_start: str,
-    rth_end: str,
-    split_mode: str,
-    split_adjust_volume: bool,
-    split_source_fingerprint: str,
-    split_events_digest_value: str,
-    symbol_split_digest_value: str,
-) -> dict[str, Any]:
-    return {
-        "version": CONVERTER_SIGNATURE_VERSION,
-        "source_layout": source_layout,
-        "lean_feed_scope": lean_feed_scope,
-        "symbol": symbol,
-        "trading_day": trading_day.isoformat(),
-        "timezone": timezone,
-        "rth_start": rth_start,
-        "rth_end": rth_end,
-        "split_mode": split_mode,
-        "split_adjust_volume": bool(split_adjust_volume),
-        "split_source_fingerprint": split_source_fingerprint,
-        "split_events_digest": split_events_digest_value,
-        "symbol_split_digest": symbol_split_digest_value,
-        **source_signature,
-    }
-
-
-def _meta_matches(meta_path: Path, expected_signature: dict[str, Any]) -> bool:
-    if not meta_path.exists():
-        return False
+def _verified_zip(path: Path, member: str, csv_bytes: bytes) -> bytes | None:
+    """Compare the actual member and payload, even when metadata still matches."""
     try:
-        existing = json.loads(meta_path.read_text(encoding="utf-8"))
-    except Exception:
+        payload = path.read_bytes()
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            if archive.namelist() == [member] and archive.read(member) == csv_bytes:
+                return payload
+    except (OSError, RuntimeError, zipfile.BadZipFile, zlib.error, EOFError, ValueError):
+        pass
+    return None
+
+
+def _publish_day(
+    cache_root: Path,
+    path: Path,
+    member: str,
+    signature: dict[str, Any],
+    csv_bytes: bytes,
+    quality: dict,
+) -> bool:
+    """Copy verified bytes into a private feed. Never modify another run's ZIP."""
+    meta = _zip_meta_path(path)
+    if path.exists():
+        if json.loads(meta.read_text(encoding="utf-8")) != signature or not _verified_zip(path, member, csv_bytes):
+            raise ValueError(f"Existing feed differs or is corrupt. Use a fresh lean_data_root: {path}")
         return False
-    return existing == expected_signature
+
+    key = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
+    cached = cache_root / "completed-bars" / key[:2] / f"{key}.zip"
+    payload = None
+    if cached.is_file():
+        payload = _verified_zip(cached, member, csv_bytes)
+        if payload is None:
+            quality["corrupt_cached_zips"] += 1
+            quality["warnings"].append(f"Corrupt cache entry rebuilt: {cached}")
+    converted = payload is None
+    if converted:
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        with (
+            NamedTemporaryFile(dir=cached.parent, delete=False) as temp,
+            zipfile.ZipFile(temp, "w", zipfile.ZIP_DEFLATED) as archive,
+        ):
+            archive.writestr(member, csv_bytes)
+        Path(temp.name).replace(cached)
+        payload = cached.read_bytes()
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("xb") as target:
+        target.write(payload)
+    with meta.open("x", encoding="utf-8") as target:
+        json.dump(signature, target, sort_keys=True, indent=2)
+    return converted
 
 
-def _write_meta(meta_path: Path, signature: dict[str, Any]) -> None:
-    meta_path.parent.mkdir(parents=True, exist_ok=True)
-    meta_path.write_text(json.dumps(signature, indent=2, sort_keys=True), encoding="utf-8")
+def _minute(value: str) -> int:
+    parsed = time.fromisoformat(value)
+    return parsed.hour * 60 + parsed.minute
 
 
-def _looks_like_daily_root(parquet_root: Path) -> bool:
-    if parquet_root.name == "1d":
-        return True
-    parts = [p.lower() for p in parquet_root.parts]
-    return len(parts) >= 2 and parts[-2:] == ["bars", "1d"]
+def _prepare_frame(
+    raw: pd.DataFrame,
+    cfg: ConversionConfig,
+    symbol: str,
+    year: int,
+    minutes: int,
+    stats: dict,
+) -> pd.DataFrame:
+    df = _normalize_source_frame(raw)
+    if df.empty or not df.ticker.astype(str).str.upper().eq(symbol).all():
+        raise ValueError(f"empty file or wrong ticker for {symbol}")
+    df["ticker"] = symbol
+    start = pd.to_datetime(df.timestamp, utc=True, errors="raise").dt.tz_convert(cfg.timezone)
+    if start.isna().any() or not start.dt.year.eq(year).all() or not start.dt.floor("min").eq(start).all():
+        raise ValueError("timestamps must exist, match the exchange year and start at whole minutes")
+    df["trading_day"] = start.dt.date
+    df["source_start"] = start
+    df = df.loc[df.trading_day.between(cfg.start_date, cfg.end_date)].sort_values("source_start").copy()
+    if df.empty:
+        return df
+    duration = pd.Timedelta(minutes=minutes)
+    if df.source_start.diff().lt(duration).any():
+        raise ValueError("duplicate or overlapping source intervals")
+
+    # LEAN delivers a minute row at its end. A 09:30–09:35 bar must be
+    # encoded at 09:34 so that its high and low first arrive at 09:35.
+    df["available"] = df.source_start + duration
+    df["timestamp_est"] = df.available - pd.Timedelta(minutes=1)
+    start_minute = df.source_start.dt.hour * 60 + df.source_start.dt.minute
+    end_minute = start_minute + minutes
+    opening = _minute(cfg.rth_start)
+    closing = df.trading_day.map(regular_close_minute).clip(upper=_minute(cfg.rth_end))
+    mixed = ((start_minute < opening) & (end_minute > opening)) | ((start_minute < closing) & (end_minute > closing))
+    stats["mixed_session_bars"] += int(mixed.sum())
+    regular = (start_minute >= opening) & (end_minute <= closing)
+    if "is_rth" in df:
+        regular &= df.is_rth.eq(True)
+    # Discard intervals that finish outside LEAN's extended-hours feed.
+    extended = (end_minute > 4 * 60) & (end_minute <= 20 * 60)
+    mask = regular if cfg.lean_feed_scope == "rth" else extended
+    stats["excluded_bars"] += int((~mask).sum())
+    df = df.loc[mask].copy()
+    values = df[["open", "high", "low", "close", "volume"]].astype(float)
+    if (
+        not np.isfinite(values).all().all()
+        or (values.low <= 0.00005).any()
+        or (values.volume < 0).any()
+        or (values.high < values[["open", "close"]].max(axis=1)).any()
+        or (values.low > values[["open", "close"]].min(axis=1)).any()
+    ):
+        raise ValueError("invalid or unrepresentable OHLCV values")
+    gaps = df.source_start.diff().gt(duration) & df.trading_day.eq(df.trading_day.shift())
+    stats["intraday_gaps"] += int(gaps.sum())
+    regular = regular.loc[mask]
+    stats["regular_hours_gaps"] += int((gaps & regular & regular.shift(fill_value=False)).sum())
+    stats["regular_hours_rows"] += int(regular.sum())
+    # Consecutive gaps cannot reveal a missing open, close or whole regular session.
+    regular_days = df.loc[regular, "trading_day"]
+    opens = set(regular_days[start_minute.loc[regular_days.index] == opening])
+    closes = set(regular_days[end_minute.loc[regular_days.index] == closing.loc[regular_days.index]])
+    for day in df.trading_day.unique():
+        if day not in opens or day not in closes:
+            stats["incomplete_regular_sessions"].append(day.isoformat())
+    return df
 
 
-def _validate_conversion_input(conv_config: ConversionConfig, files: list[Path]) -> None:
-    if conv_config.source_layout != "symbol_year":
-        raise ValueError(f"unsupported source_layout: {conv_config.source_layout}")
+def _quality_report(cfg: ConversionConfig, symbols: set[str], files: list[Path], minutes: int) -> dict:
+    quality: dict[str, Any] = {
+        "version": CONVERTER_SIGNATURE_VERSION,
+        "source_minutes": minutes,
+        "source_timestamp": "interval_start",
+        "available_at": "interval_end",
+        "timezone": cfg.timezone,
+        "lean_feed_scope": cfg.lean_feed_scope,
+        "rth_start": cfg.rth_start,
+        "rth_end": cfg.rth_end,
+        "start_date": cfg.start_date.isoformat(),
+        "end_date": cfg.end_date.isoformat(),
+        "split_adjustment_mode": cfg.split_adjustment_mode,
+        "first_real_bar_utc": {},
+        "last_real_bar_utc": {},
+        "inputs": [],
+        "feature_files": [],
+        "symbols": {},
+        "errors": [],
+        "warnings": [],
+        "corrupt_cached_zips": 0,
+        "universe": "fixed_list_only",
+    }
+    years = set(range(cfg.start_date.year, cfg.end_date.year + 1))
+    found: dict[str, set[int]] = {s: set() for s in symbols}
+    for path in files:
+        found[path.parent.name.split("=", 1)[1].upper()].add(int(path.stem.split("=")[1]))
+    for symbol in sorted(symbols):
+        missing = sorted(years - found[symbol])
+        quality["symbols"][symbol] = {
+            "missing_years": missing,
+            "session_dates": [],
+            "sessions": 0,
+            "rows": 0,
+            "intraday_gaps": 0,
+            "regular_hours_gaps": 0,
+            "regular_hours_rows": 0,
+            "incomplete_regular_sessions": [],
+            "mixed_session_bars": 0,
+            "excluded_bars": 0,
+        }
+        if missing:
+            quality["errors"].append(f"{symbol}: missing parquet years {missing}")
 
-    if _looks_like_daily_root(conv_config.parquet_root):
-        raise ValueError(
-            "bars/1d is not supported for LEAN minute conversion. "
-            "Use an intraday root such as bars/5m, bars/15m, or bars/1h."
-        )
+    if cfg.parquet_root.parent.name == "bars":
+        manifests = cfg.parquet_root.parent.parent / "manifests"
+        # These files may be queried by LEAN independently of the bar ZIPs.
+        # Record availability separately from runtime hit/miss counters.
+        for path in files:
+            for kind in ("indicators_daily", "features_premarket"):
+                feature = manifests.parent / kind / path.relative_to(cfg.parquet_root)
+                if feature.is_file():
+                    quality["feature_files"].append(
+                        {
+                            "kind": kind,
+                            "path": str(feature.resolve()),
+                            "sha256": sha256_file(feature),
+                        }
+                    )
+        build = manifests / "build_manifest.json"
+        selected = manifests / "selected_minutes.json"
+        if build.exists() or is_frozen_dataset_path(cfg.parquet_root):
+            manifest = json.loads(build.read_text(encoding="utf-8"))
+            quality["build_manifest_sha256"] = sha256_file(build)
+            horizon = date.fromisoformat(manifest["split_horizon_end_date"])
+            quality["build_horizon"] = horizon.isoformat()
+            if cfg.end_date > horizon:
+                quality["errors"].append(f"Requested end exceeds build horizon {horizon}")
+            if manifest.get("summary", {}).get("universe_filter_enabled"):
+                quality["universe"] = "same_year_prefiltered"
+                quality["warnings"].append("Annual preselection limits this dataset to fixed-symbol case studies")
+        if selected.is_file():
+            manifest = json.loads(selected.read_text(encoding="utf-8"))
+            quality["selected_minutes"] = manifest
+            quality["selected_minutes_sha256"] = sha256_file(selected)
+            if (
+                minutes != 1
+                or manifest.get("source") != "selected_raw_minutes"
+                or manifest.get("universe") != "fixed_list_only"
+                or not symbols.issubset(manifest.get("symbols", []))
+                or manifest.get("split_adjustment_mode") != cfg.split_adjustment_mode
+                or not manifest.get("split_events_sha256")
+                or not manifest.get("inputs")
+                or not manifest.get("outputs")
+            ):
+                quality["errors"].append("Selected minute provenance is incomplete or inconsistent with this run")
+            if manifest.get("session") == "rth" and cfg.lean_feed_scope != "rth":
+                quality["errors"].append("RTH subset cannot provide a full feed")
+            if cfg.start_date < date.fromisoformat(manifest["start_date"]) or (
+                cfg.end_date > date.fromisoformat(manifest["end_date"])
+            ):
+                quality["errors"].append("Requested period exceeds selected minute extract")
+    return quality
 
-    if not files:
-        raise ValueError(
-            "no symbol/year parquet files found under data.parquet_root for the requested period/tickers"
-        )
+
+def _check_coverage(cfg: ConversionConfig, quality: dict) -> None:
+    expected = [day.isoformat() for day in us_equity_sessions(cfg.start_date, cfg.end_date)]
+    for symbol, stats in quality["symbols"].items():
+        days = stats["session_dates"]
+        stats["sessions"] = len(days)
+        stats["missing_sessions"] = sorted(set(expected) - set(days))
+        if not days:
+            quality["errors"].append(f"{symbol}: no matching real bars")
+        elif expected and days[-1] < expected[-1]:
+            quality["errors"].append(f"{symbol}: last real session {days[-1]} precedes {expected[-1]}")
+        if stats["missing_sessions"] or stats["intraday_gaps"]:
+            quality["warnings"].append(
+                f"{symbol}: {len(stats['missing_sessions'])} missing sessions, "
+                f"{stats['intraday_gaps']} intraday gaps, {stats['regular_hours_gaps']} within regular hours"
+            )
+        if stats["incomplete_regular_sessions"]:
+            quality["warnings"].append(
+                f"{symbol}: {len(stats['incomplete_regular_sessions'])} sessions missing the regular open or close"
+            )
+        if stats["mixed_session_bars"]:
+            quality["warnings"].append(f"{symbol}: {stats['mixed_session_bars']} bars cross a session boundary")
 
 
 def convert_parquet_to_lean(
@@ -231,187 +426,145 @@ def convert_parquet_to_lean(
     *,
     progress_callback: object | None = None,
 ) -> ConversionReport:
-    """Convert parquet OHLCV files to LEAN minute data format."""
+    """Build a feed in a private destination, reusing only verified cache entries."""
     del progress_callback
+    cfg = conv_config
+    minutes = source_interval_minutes(cfg.parquet_root)
+    if cfg.timezone != "America/New_York":
+        raise ValueError("LEAN US equity minute CSVs require America/New_York exchange time")
+    if cfg.source_layout != "symbol_year":
+        raise ValueError(f"unsupported source_layout: {cfg.source_layout}")
+    if cfg.lean_feed_scope not in {"full", "rth"}:
+        raise ValueError(f"unsupported lean_feed_scope: {cfg.lean_feed_scope}")
+    if cfg.split_adjustment_mode not in {"none", "splits_backward"}:
+        raise ValueError(f"unsupported split_adjustment_mode: {cfg.split_adjustment_mode}")
+    if is_frozen_dataset_path(cfg.parquet_root) and cfg.split_adjustment_mode != "none":
+        raise ValueError("split adjustment must stay disabled for the frozen split-adjusted dataset")
+    if any(
+        is_frozen_dataset_path(path) or path.resolve().is_relative_to(cfg.parquet_root.resolve())
+        for path in [cfg.lean_data_root, cfg.cache_root]
+    ):
+        raise ValueError("Keep the feed and cache outside the source dataset")
 
-    tickers_upper = {t.upper() for t in conv_config.tickers}
-    files = _symbol_year_files(
-        conv_config.parquet_root,
-        tickers_upper,
-        conv_config.start_date,
-        conv_config.end_date,
-    )
-    _validate_conversion_input(conv_config, files)
-
-    lean_root = conv_config.lean_data_root
-    lean_root.mkdir(parents=True, exist_ok=True)
-
-    split_mode = str(conv_config.split_adjustment_mode or "none")
-    if split_mode not in {"none", "splits_backward"}:
-        raise ValueError(f"unsupported split_adjustment_mode: {split_mode}")
-
-    if conv_config.lean_feed_scope not in {"full", "rth"}:
-        raise ValueError(f"unsupported lean_feed_scope: {conv_config.lean_feed_scope}")
-
-    if is_frozen_dataset_path(conv_config.parquet_root) and split_mode != "none":
-        raise ValueError(
-            "split adjustment must stay disabled (data.split_adjustment_mode=none) for the frozen split-adjusted dataset"
-        )
-
-    split_events: dict[str, list[Any]] = {}
-    split_source_fp = ""
-    split_digest = ""
-    if split_mode == "splits_backward":
+    symbols = {ticker.upper() for ticker in cfg.tickers}
+    files = _symbol_year_files(cfg.parquet_root, symbols, cfg.start_date, cfg.end_date)
+    if not files:
+        raise ValueError(f"no symbol/year parquet files found under {cfg.parquet_root} for {sorted(symbols)}")
+    if not symbols:
+        symbols = {path.parent.name.split("=", 1)[1].upper() for path in files}
+    if any(not re.fullmatch(r"[A-Z0-9][A-Z0-9.-]*", symbol) for symbol in symbols):
+        raise ValueError("Invalid stock symbol")
+    quality = _quality_report(cfg, symbols, files, minutes)
+    signature = {
+        "version": CONVERTER_SIGNATURE_VERSION,
+        "source_layout": cfg.source_layout,
+        "lean_feed_scope": cfg.lean_feed_scope,
+        "timezone": cfg.timezone,
+        "rth_start": cfg.rth_start,
+        "rth_end": cfg.rth_end,
+        "source_minutes": minutes,
+        "split_mode": cfg.split_adjustment_mode,
+        "split_adjust_volume": cfg.split_adjust_volume,
+    }
+    split_events = {}
+    if cfg.split_adjustment_mode == "splits_backward":
         try:
-            split_events = load_split_events(
-                Path(conv_config.split_events_file),
-                tickers=tickers_upper,
-                end_date=conv_config.end_date,
-            )
+            split_events = load_split_events(cfg.split_events_file, tickers=symbols, end_date=cfg.end_date)
         except SplitAdjustmentError as exc:
-            raise RuntimeError(
-                f"split adjustment enabled but split events could not be loaded: {exc}"
-            ) from exc
-        split_source_fp = file_fingerprint(Path(conv_config.split_events_file))
-        split_digest = split_events_digest(split_events)
+            raise RuntimeError(f"split adjustment enabled but split events could not be loaded: {exc}") from exc
+        signature["split_source_fingerprint"] = file_fingerprint(cfg.split_events_file)
+        signature["split_events_digest"] = split_events_digest(split_events)
+        quality["split_events_sha256"] = sha256_file(cfg.split_events_file)
 
-    total_converted = 0
-    total_skipped = 0
-    total_rows = 0
-    total_rows_adjusted = 0
-    symbols_with_splits_seen: set[str] = set()
-    split_events_loaded = count_split_events(split_events)
-    unreadable_files = 0
-    unreadable_file_samples: list[str] = []
-
-    rth_start_parts = conv_config.rth_start.split(":")
-    rth_end_parts = conv_config.rth_end.split(":")
-    rth_start_minute = int(rth_start_parts[0]) * 60 + int(rth_start_parts[1])
-    rth_end_minute = int(rth_end_parts[0]) * 60 + int(rth_end_parts[1])
-
-    for file_path in files:
+    converted = skipped = written = adjusted = 0
+    unreadable = []
+    split_symbols = set()
+    expected_paths = set()
+    minute_root = cfg.lean_data_root / "equity" / "usa" / "minute"
+    existing = set(minute_root.glob("*/*.zip"))
+    selected_hashes = {
+        entry["path"]: entry["sha256"] for entry in quality.get("selected_minutes", {}).get("outputs", [])
+    }
+    for path in files:
+        symbol = path.parent.name.split("=", 1)[1].upper()
+        year = int(path.stem.split("=", 1)[1])
+        stats = quality["symbols"][symbol]
+        source = {"path": str(path.resolve()), "symbol": symbol, "year": year}
+        quality["inputs"].append(source)
         try:
-            raw = pd.read_parquet(file_path)
-        except Exception:
-            unreadable_files += 1
-            if len(unreadable_file_samples) < 20:
-                unreadable_file_samples.append(str(file_path))
+            # Digest the exact bytes passed to Parquet, including when mtime is preserved.
+            payload = path.read_bytes()
+            source["sha256"] = hashlib.sha256(payload).hexdigest()
+            if selected_hashes and source["sha256"] != selected_hashes.get(
+                path.relative_to(cfg.parquet_root.parent.parent).as_posix()
+            ):
+                raise ValueError("selected minute extract hash mismatch")
+            df = _prepare_frame(pd.read_parquet(io.BytesIO(payload)), cfg, symbol, year, minutes, stats)
+        except (ValueError, OSError, TypeError, KeyError) as exc:
+            unreadable.append(str(path))
+            source["error"] = str(exc)
+            quality["errors"].append(f"{path}: {exc}")
             continue
-
-        df = _normalize_source_frame(raw)
         if df.empty:
             continue
-
-        df["ticker"] = df["ticker"].astype(str).str.upper()
-        if tickers_upper:
-            df = df[df["ticker"].isin(tickers_upper)].copy()
-            if df.empty:
-                continue
-
-        ts = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
-        valid_ts = ts.notna()
-        if not valid_ts.any():
-            continue
-
-        df = df.loc[valid_ts].copy()
-        ts = ts.loc[valid_ts]
-        ts_local = ts.dt.tz_convert(conv_config.timezone)
-
-        local_day = ts_local.dt.date
-        in_range = (local_day >= conv_config.start_date) & (local_day <= conv_config.end_date)
-        if not in_range.any():
-            continue
-
-        df = df.loc[in_range].copy()
-        ts_local = ts_local.loc[in_range]
-        df["timestamp_est"] = ts_local
-
-        if conv_config.lean_feed_scope == "rth":
-            if "is_rth" in df.columns:
-                is_rth = df["is_rth"].fillna(False).astype(bool)
-                df = df.loc[is_rth].copy()
-            else:
-                minute_of_day = ts_local.dt.hour * 60 + ts_local.dt.minute
-                df = df[(minute_of_day >= rth_start_minute) & (minute_of_day < rth_end_minute)].copy()
-            if df.empty:
-                continue
-
-        df["trading_day"] = df["timestamp_est"].dt.date
-
-        if split_mode == "splits_backward" and split_events:
-            df, _, rows_adjusted = apply_backward_split_adjustments(
+        if symbol in split_events:
+            df, _, count = apply_backward_split_adjustments(
                 df,
                 symbol_col="ticker",
                 local_day=df["trading_day"],
                 split_events=split_events,
-                adjust_volume=bool(conv_config.split_adjust_volume),
+                adjust_volume=cfg.split_adjust_volume,
             )
-            total_rows_adjusted += rows_adjusted
-            symbols_in_file = set(df["ticker"].astype(str).str.upper().unique())
-            symbols_with_splits_seen.update(symbols_in_file.intersection(split_events.keys()))
+            adjusted += count
+            split_symbols.add(symbol)
+        first = df.available.iloc[0].tz_convert("UTC").isoformat()
+        last = df.available.iloc[-1].tz_convert("UTC").isoformat()
+        quality["first_real_bar_utc"].setdefault(symbol, first)
+        quality["last_real_bar_utc"][symbol] = last
+        stats["rows"] += len(df)
+        stats["session_dates"].extend(day.isoformat() for day in df.trading_day.unique())
+        source.update(rows=len(df), first_real_bar_utc=first, last_real_bar_utc=last)
+        for day, group in df.groupby("trading_day"):
+            target = _lean_zip_path(cfg.lean_data_root, symbol, day)
+            if existing and target not in existing:
+                raise ValueError("Cannot extend an existing feed. Use a fresh lean_data_root")
+            expected_paths.add(target)
+            day_signature = {
+                **signature,
+                "symbol": symbol,
+                "trading_day": day.isoformat(),
+                "source_path": source["path"],
+                "source_sha256": source["sha256"],
+                "symbol_split_digest": symbol_split_digest(split_events.get(symbol, [])),
+            }
+            if _publish_day(
+                cfg.cache_root,
+                target,
+                _lean_member_name(symbol, day),
+                day_signature,
+                _to_lean_csv_bytes(group),
+                quality,
+            ):
+                converted += 1
+                written += len(group)
+            else:
+                skipped += 1
 
-        source_signature = _source_file_signature(file_path)
-
-        for (ticker, day), group in df.groupby(["ticker", "trading_day"]):
-            symbol = str(ticker).upper()
-            trading_day = day if isinstance(day, date) else day
-
-            zip_path = _lean_zip_path(lean_root, symbol, trading_day)
-            meta_path = _zip_meta_path(zip_path)
-            symbol_digest = symbol_split_digest(split_events.get(symbol, [])) if split_mode == "splits_backward" else ""
-            signature = _build_group_signature(
-                source_signature=source_signature,
-                source_layout=conv_config.source_layout,
-                lean_feed_scope=conv_config.lean_feed_scope,
-                symbol=symbol,
-                trading_day=trading_day,
-                timezone=conv_config.timezone,
-                rth_start=conv_config.rth_start,
-                rth_end=conv_config.rth_end,
-                split_mode=split_mode,
-                split_adjust_volume=bool(conv_config.split_adjust_volume),
-                split_source_fingerprint=split_source_fp,
-                split_events_digest_value=split_digest,
-                symbol_split_digest_value=symbol_digest,
-            )
-
-            if zip_path.exists() and _meta_matches(meta_path, signature):
-                total_skipped += 1
-                continue
-
-            zip_path.parent.mkdir(parents=True, exist_ok=True)
-            sorted_group = group.sort_values("timestamp_est")
-            csv_bytes = _to_lean_csv_bytes(sorted_group)
-
-            member_name = _lean_member_name(symbol, trading_day)
-            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-                zf.writestr(member_name, csv_bytes)
-            _write_meta(meta_path, signature)
-
-            total_converted += 1
-            total_rows += len(sorted_group)
-
-
-    if unreadable_files == len(files) and total_converted == 0 and total_skipped == 0 and total_rows == 0:
-        sample_text = ", ".join(unreadable_file_samples[:3])
-        raise RuntimeError(
-            "all candidate parquet files were unreadable during conversion"
-            + (f" (samples: {sample_text})" if sample_text else "")
-        )
-
-    if total_converted == 0 and total_skipped == 0:
-        raise ValueError(
-            "no LEAN bars matched the selected symbols, dates and session. "
-            "Check data.parquet_root, universe and period."
-        )
-
+    if len(unreadable) == len(files):
+        raise RuntimeError(f"all candidate parquet files were unreadable: {quality['errors'][:5]}")
+    if not expected_paths:
+        raise ValueError("no LEAN bars matched the selected symbols, dates and session")
+    if existing - expected_paths:
+        raise ValueError("Unexpected ZIP in existing feed. Use a fresh lean_data_root")
+    _check_coverage(cfg, quality)
     return ConversionReport(
-        converted_files=total_converted,
-        skipped_files=total_skipped,
-        rows_written=total_rows,
-        split_events_loaded=split_events_loaded,
-        symbols_with_splits=len(symbols_with_splits_seen),
-        rows_adjusted=total_rows_adjusted,
-        unreadable_files=unreadable_files,
-        unreadable_file_samples=(unreadable_file_samples or []),
+        converted_files=converted,
+        skipped_files=skipped,
+        rows_written=written,
+        split_events_loaded=count_split_events(split_events),
+        symbols_with_splits=len(split_symbols),
+        rows_adjusted=adjusted,
+        unreadable_files=len(unreadable),
+        unreadable_file_samples=unreadable[:20],
+        quality=quality,
     )

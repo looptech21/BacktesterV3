@@ -130,21 +130,27 @@ class BacktestService:
             raise RuntimeError("start_sweep must be called from a running event loop") from exc
 
         job_id = uuid4().hex[:12]
-        first_name = configs[0][0] if configs else "sweep"
+        planned = self.state.db.plan_sweep(sweep_group_id, configs)
+        first_name = configs[0][0]
         run_label = f"{first_name} (+{len(configs) - 1} more)"
         job = JobState(job_id=job_id, run_name=run_label, status="queued", message="Queued")
         self.state.add_job(job)
 
-        task = loop.create_task(self._execute_sweep(job_id, configs, sweep_group_id))
+        task = loop.create_task(self._execute_sweep(job_id, configs, sweep_group_id, planned))
         self.state.set_job_task(job_id, task)
         return job_id
 
     async def _execute_sweep(
-        self, job_id: str, configs: list[tuple[str, dict[str, Any], RunConfig]], sweep_group_id: str
+        self,
+        job_id: str,
+        configs: list[tuple[str, dict[str, Any], RunConfig]],
+        sweep_group_id: str,
+        planned: list[int],
     ) -> None:
         total = len(configs)
         ok_count = 0
         err_count = 0
+        skipped_count = 0
 
         self.state.update_job(
             job_id,
@@ -168,39 +174,43 @@ class BacktestService:
             def progress_callback(stage: str, message: str, frac: float | None, _idx: int = idx) -> None:
                 self.state.update_job(job_id, stage=stage, message=f"[{_idx}/{total}] {message}", fraction=frac)
 
+            run_id = planned[i - 1]
             try:
+                self.state.db.start_variant(run_id)
                 result = await asyncio.to_thread(
                     run_pipeline,
                     config,
                     output_root=self.state.output_root,
                     progress_callback=progress_callback,
                 )
-                self._save_sweep_run(result, sweep_group_id)
+                self._save_sweep_run(result, sweep_group_id, run_id)
                 if result.status == "ok":
                     ok_count += 1
+                elif result.status == "skipped":
+                    skipped_count += 1
                 else:
                     err_count += 1
             except Exception as exc:
                 err_count += 1
+                self.state.db.fail_variant(run_id, str(exc))
                 self.state.append_job_event(
                     job_id, stage="error", message=f"{run_name} failed: {exc}", fraction=fraction
                 )
 
         finished_at = _utc_now_iso()
-        final_status = "ok" if ok_count > 0 else "error"
-        self.state.append_job_event(
-            job_id, stage="done", message=f"Sweep done: {ok_count} ok, {err_count} errors", fraction=1.0
-        )
+        final_status = "ok" if ok_count == total else "skipped" if skipped_count == total else "error"
+        message = f"Sweep finished: {ok_count}/{total} ok, {skipped_count} skipped, {err_count} errors"
+        self.state.append_job_event(job_id, stage="done", message=message, fraction=1.0)
         self.state.update_job(
             job_id,
             status=final_status,
             finished_at=finished_at,
-            message=f"Sweep finished: {ok_count}/{total} ok",
+            message=message,
             fraction=1.0,
         )
         self.state.clear_active_job(job_id)
 
-    def _save_sweep_run(self, result: RunResult, sweep_group_id: str) -> None:
+    def _save_sweep_run(self, result: RunResult, sweep_group_id: str, run_id: int) -> None:
         finished_at = _utc_now_iso()
         stage_dicts = [
             {
@@ -225,7 +235,7 @@ class BacktestService:
             error=result.error,
             sweep_group_id=sweep_group_id,
         )
-        run_id = self.state.db.save_run(summary)
+        self.state.db.finish_variant(run_id, summary)
         self.state.set_selected_run_id(run_id)
 
     def get_job(self, job_id: str) -> JobState | None:
@@ -267,6 +277,8 @@ class BacktestService:
 
         return {
             "manifest": manifest,
+            "fills": self._read_json_if_exists(run_dir / "lean_fills_normalized.json", default=[]),
+            "open_lots": self._read_json_if_exists(run_dir / "open_lots.json", default=[]),
             "metrics": metrics,
             "trades": trades,
             "run_config": run_config,

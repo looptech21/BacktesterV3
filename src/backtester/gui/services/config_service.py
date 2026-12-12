@@ -113,6 +113,16 @@ class ConfigService:
             },
             "output": {"dir": self.state.output_root},
         }
+        step = {"5m": 5, "15m": 15, "1h": 60}.get(parquet_root.name, 1)
+        if step > 1:
+            windows = sorted({step, 60})
+            base["setups"] = {
+                "common_breakout": {"entry_ladder_minutes": windows},
+                "episodic_pivot": {
+                    "entry_ladder_minutes": windows,
+                    "opening_volume_window_minutes": ((20 + step - 1) // step) * step,
+                },
+            }
         return RunConfig.model_validate(base)
 
     def config_to_yaml(self, config: RunConfig) -> str:

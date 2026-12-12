@@ -28,6 +28,7 @@ class LeanResult:
     log_path: Path | None
     lean_config_path: Path | None
     error: str | None = None
+    image: str | None = None
 
 
 def _docker_cli() -> str | None:
@@ -51,7 +52,11 @@ def docker_status() -> tuple[bool, str]:
     try:
         probe = subprocess.run(
             [binary, "info", "--format", "{{.OSType}}"],
-            capture_output=True, encoding="utf-8", errors="replace", timeout=8, check=False,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, f"Docker engine check failed: {exc}"
@@ -113,7 +118,7 @@ def _normalize_algorithm_file(raw: str) -> str:
     )
     for prefix in prefixes:
         if value.startswith(prefix):
-            value = value[len(prefix):]
+            value = value[len(prefix) :]
             break
     return value or "QM_MVP.py"
 
@@ -174,7 +179,11 @@ def build_lean_config(
             "experiment-id": experiment_id,
             "start-date": str(config.period.start_date),
             "end-date": str(config.period.end_date),
-            "tickers": ",".join(config.resolved_tickers()),
+            "tickers": ",".join(
+                config.universe.tickers
+                if config.universe.mode == "custom_list" and not config.universe.tickers_csv
+                else config.resolved_tickers()
+            ),
             "config-json": json.dumps(config_json_payload or config.model_dump(mode="json"), default=str),
         },
     }
@@ -230,17 +239,41 @@ def run_lean_docker(
     if os.name == "nt" and Path(binary).is_absolute():
         # The Docker CLI locates its bundled credential helper through PATH.
         env["PATH"] = str(Path(binary).parent) + os.pathsep + env.get("PATH", "")
+    image = config.runner.docker_image
+    if "@sha256:" not in image:
+        # Resolve floating tags before executing, never silently substitute another version.
+        inspect = subprocess.run(
+            [binary, "image", "inspect", image, "--format", "{{.Id}}"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        image = inspect.stdout.strip()
+        if not image.startswith("sha256:"):
+            raise RunnerError("Docker did not resolve the requested image to a local digest")
     cmd = [
-        binary, "run", "--rm",
-        "--entrypoint", "bash",
-        "-w", "/workspace",
-        "-e", "PYTHONPATH=/workspace/src:/workspace",
-        "-v", f"{repo_root.resolve()}:/workspace",
-        "-v", f"{prepared_dataset_root.resolve()}:/Lean/PreparedDataset:ro",
-        "-v", f"{lean_data_root}:/Lean/HostData",
-        "-v", f"{run_dir.resolve()}:/Lean/Results",
-        config.runner.docker_image,
-        "-lc", script,
+        binary,
+        "run",
+        "--rm",
+        "--entrypoint",
+        "bash",
+        "-w",
+        "/workspace",
+        "-e",
+        "PYTHONPATH=/workspace/src:/workspace",
+        "-v",
+        f"{repo_root.resolve()}:/workspace:ro",
+        "-v",
+        f"{prepared_dataset_root.resolve()}:/Lean/PreparedDataset:ro",
+        "-v",
+        f"{lean_data_root}:/Lean/HostData",
+        "-v",
+        f"{run_dir.resolve()}:/Lean/Results",
+        image,
+        "-lc",
+        script,
     ]
 
     proc = subprocess.run(cmd, env=env, capture_output=True, encoding="utf-8", errors="replace", check=False)
@@ -258,6 +291,7 @@ def run_lean_docker(
         log_path=log_path,
         lean_config_path=lean_cfg_path,
         error=error_text,
+        image=image,
     )
 
 

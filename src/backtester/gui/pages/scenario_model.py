@@ -8,12 +8,14 @@ import re
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Any, Literal, Union, get_args, get_origin
+from types import UnionType
+from typing import Annotated, Any, Literal, Union, get_args, get_origin
 
 from pydantic import BaseModel
 
 from backtester.config import RunConfig
 from backtester.paths import host_path
+from backtester.sweep.grid import INACTIVE_SWEEP_FIELDS
 
 MAX_COMBOS = 200
 WARN_COMBOS = 50
@@ -77,16 +79,18 @@ class GeneratedSweepBatch:
     is_stale: bool = False
 
 
-SECTION_ORDER: list[Literal[
-    "Data",
-    "Universe",
-    "Period",
-    "Common Breakout",
-    "Episodic Pivot",
-    "Execution",
-    "Runner",
-    "Output",
-]] = [
+SECTION_ORDER: list[
+    Literal[
+        "Data",
+        "Universe",
+        "Period",
+        "Common Breakout",
+        "Episodic Pivot",
+        "Execution",
+        "Runner",
+        "Output",
+    ]
+] = [
     "Data",
     "Universe",
     "Period",
@@ -176,7 +180,9 @@ CURATED_SWEEP_VALUES: dict[str, list[Any]] = {
 }
 
 
-def _section_from_path(path: str) -> Literal[
+def _section_from_path(
+    path: str,
+) -> Literal[
     "Data",
     "Universe",
     "Period",
@@ -241,7 +247,9 @@ def _default_value_for_field(default: Any, default_factory: Any | None) -> Any:
     return None
 
 
-def _annotation_kind(annotation: Any) -> tuple[
+def _annotation_kind(
+    annotation: Any,
+) -> tuple[
     Literal[
         "int",
         "float",
@@ -284,10 +292,12 @@ def _annotation_kind(annotation: Any) -> tuple[
         if inner is str:
             return "str_list", None
 
-    if origin is Union:
+    if origin in (Union, UnionType):
         non_none = [arg for arg in args if arg is not type(None)]
         if len(non_none) == 1:
             inner = non_none[0]
+            if get_origin(inner) is Annotated:
+                inner = get_args(inner)[0]
             if inner is int:
                 return "optional_int", None
             if inner is float:
@@ -314,7 +324,7 @@ def _iter_leaf_fields(model: type[BaseModel], prefix: str = "") -> list[tuple[st
             pass
 
         origin = get_origin(annotation)
-        if origin is Union:
+        if origin in (Union, UnionType):
             non_none = [arg for arg in get_args(annotation) if arg is not type(None)]
             if len(non_none) == 1:
                 inner = non_none[0]
@@ -336,7 +346,7 @@ def _build_field_specs() -> list[ScenarioFieldSpec]:
         section = _section_from_path(path)
         kind, enum_values = _annotation_kind(annotation)
         sweep_enabled = path.startswith(_SWEEP_PATHS)
-        lock_only = not sweep_enabled
+        lock_only = not sweep_enabled or path in INACTIVE_SWEEP_FIELDS
 
         allowed_values = enum_values
         if sweep_enabled:
@@ -473,6 +483,8 @@ def _parse_int_list(raw_value: Any) -> list[int]:
     if isinstance(raw_value, list):
         out: list[int] = []
         for item in raw_value:
+            if not float(item).is_integer():
+                raise ValueError("Expected an integer number of minutes")
             minute = int(float(item))
             if minute <= 0:
                 raise ValueError("list values must be > 0")
@@ -490,6 +502,8 @@ def _parse_int_list(raw_value: Any) -> list[int]:
         t = token.strip()
         if not t:
             continue
+        if not float(t).is_integer():
+            raise ValueError("Expected an integer number of minutes")
         minute = int(float(t))
         if minute <= 0:
             raise ValueError("list values must be > 0")
@@ -504,6 +518,8 @@ def _coerce_param_kind(spec: ScenarioFieldSpec, raw_value: Any) -> Any:
     if spec.kind == "optional_int":
         if raw_value in (None, ""):
             return None
+        if not float(raw_value).is_integer():
+            raise ValueError(f"{spec.label}: expected integer")
         return int(float(raw_value))
 
     if spec.kind == "optional_float":
@@ -520,6 +536,8 @@ def _coerce_param_kind(spec: ScenarioFieldSpec, raw_value: Any) -> Any:
         raise ValueError(f"{spec.label}: value is required")
 
     if spec.kind == "int":
+        if not float(raw_value).is_integer():
+            raise ValueError(f"{spec.label}: expected integer")
         return int(float(raw_value))
 
     if spec.kind == "float":
@@ -820,6 +838,7 @@ def load_row_states_from_payload(
     *,
     config: RunConfig,
     payload: dict[str, Any] | None,
+    strict: bool = False,
 ) -> dict[str, SweepRowState]:
     row_states = default_row_states(config)
     if not payload:
@@ -836,12 +855,21 @@ def load_row_states_from_payload(
 
     for path, item in rows.items():
         if path not in row_states or not isinstance(item, dict):
+            if strict:
+                raise ValueError(f"Invalid scenario row: {path}")
             continue
         spec = SCENARIO_FIELD_MAP.get(path)
         if spec is None or not spec.sweep_enabled:
             continue
 
         mode = str(item.get("mode", "off")).strip().lower()
+        if strict and (
+            mode not in {"off", "lock", "sweep"}
+            or "mode" not in item
+            or (spec.lock_only and mode == "sweep")
+            or set(item) - {"mode", "lock_value", "sweep_values"}
+        ):
+            raise ValueError(f"Invalid scenario mode or fields: {path}")
         if mode not in {"off", "lock", "sweep"}:
             mode = "off"
         if spec.lock_only and mode == "sweep":
@@ -864,11 +892,68 @@ def load_row_states_from_payload(
         base_value = get_nested(config_dict, spec.path)
         options = effective_row_options(spec, baseline_value=base_value, row_state=draft_state)
         try:
-            apply_selected_values_to_row_state(spec, row_states[path], raw_selected, allowed_values=options)
-        except Exception:
+            parsed = apply_selected_values_to_row_state(spec, row_states[path], raw_selected, allowed_values=options)
+            if strict and (row_states[path].mode != mode or len(parsed) != len(raw_selected)):
+                raise ValueError(f"Inconsistent selection: {path}")
+        except Exception as exc:
+            if strict:
+                raise ValueError(f"Invalid scenario row {path}: {exc}") from exc
             continue
 
     return row_states
+
+
+def validated_scenario(payload: dict[str, Any]) -> dict[str, Any]:
+    """Build the complete replacement without mutating the active scenario."""
+    from backtester.config import SweepConfig
+    from backtester.sweep.grid import expand_sweep
+
+    if payload.get("schema_version") != "3.0.0":
+        raise ValueError("Unsupported scenario version")
+    if set(payload) - {
+        "schema_version",
+        "base_config",
+        "rows",
+        "single_values",
+        "name_template",
+        "base_source_mode",
+        "base_source_ref",
+    }:
+        raise ValueError("Unknown scenario fields")
+    base = RunConfig.model_validate(payload.get("base_config"))
+    raw = payload.get("single_values")
+    if not isinstance(payload.get("rows"), dict) or not isinstance(raw, dict):
+        raise ValueError("Missing scenario fields")
+    rows = load_row_states_from_payload(config=base, payload=payload, strict=True)
+    single = build_empty_single_values(base)
+    for key, value in raw.items():
+        if key not in single:
+            raise ValueError(f"Unknown scenario field: {key}")
+        single[key] = coerce_param_value(SCENARIO_FIELD_MAP[key], value)
+    template = payload.get("name_template")
+    mode = payload.get("base_source_mode", "current")
+    if (
+        not isinstance(template, str)
+        or not validate_name_template(template)[0]
+        or mode not in ("current", "recent", "yaml")
+    ):
+        raise ValueError("Invalid name template or scenario source")
+    effective = build_effective_config(base, rows, single)
+    grid, errors, _, _ = build_grid_values(rows)
+    errors += guard_errors_for_rows(base_config=effective, row_states=rows)
+    if errors:
+        raise ValueError(" / ".join(errors))
+    if scenario_count(grid) > MAX_COMBOS:
+        raise ValueError("Too many combinations")
+    expand_sweep(SweepConfig(base_config=Path("inline"), grid={"values": grid}), effective)
+    return {
+        "base_config": base,
+        "row_states": rows,
+        "single_values": single,
+        "base_config_fingerprint": config_fingerprint(base),
+        "base_source_mode": mode,
+        "base_source_ref": payload.get("base_source_ref"),
+    }
 
 
 def build_effective_config(

@@ -7,14 +7,14 @@ Detects gap-up + volume confirmation setups for momentum entries.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pandas as pd
 
 from backtester.engine.strategies.base import SetupAdapter, ensure_daily_history_columns
 from backtester.models import DailyScanContext, SetupSignal
 
-RULE_VERSION = "episodic_pivot_v2"
+RULE_VERSION = "episodic_pivot_v3_reference"
 
 
 @dataclass(frozen=True)
@@ -68,7 +68,7 @@ class EpisodicPivotAdapter(SetupAdapter):
         else:
             runup_pct = 0.0
 
-        signal_ts = datetime.combine(ctx.signal_day, datetime.min.time(), tzinfo=timezone.utc) - timedelta(minutes=1)
+        signal_ts = ctx.generated_at_utc
         signal = SetupSignal(
             symbol=symbol,
             setup_type="episodic_pivot",
@@ -76,7 +76,7 @@ class EpisodicPivotAdapter(SetupAdapter):
             trading_day=ctx.signal_day,
             breakout_level=None,
             stop_level=float(last["low"]),
-            validity_end_ts_utc=signal_ts + timedelta(days=1),
+            validity_end_ts_utc=datetime.combine(ctx.signal_day + timedelta(days=1), datetime.min.time(), tzinfo=UTC),
             metadata={
                 "rule_version": self.params.rule_version or RULE_VERSION,
                 "requires_intraday_confirmation": True,

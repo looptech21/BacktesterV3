@@ -12,18 +12,19 @@ import json
 import sqlite3
 import threading
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 from backtester.config import RunConfig
+from backtester.experiment import experiment_id
 from backtester.paths import host_path
 
 JobStatus = Literal["queued", "running", "ok", "error", "skipped"]
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 @dataclass
@@ -48,7 +49,7 @@ class RunSummary:
             run_name=str(row["run_name"]),
             experiment_id=str(row["experiment_id"]),
             status=str(row["status"]),
-            run_dir=str(host_path(row["run_dir"])),
+            run_dir="" if row["run_dir"].startswith("pending://") else str(host_path(row["run_dir"])),
             created_at=str(row["created_at"]),
             finished_at=row["finished_at"],
             metrics=json.loads(row["metrics_json"] or "{}"),
@@ -115,6 +116,12 @@ class StateDB:
             stages_json TEXT NOT NULL,
             error TEXT,
             sweep_group_id TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS sweep_plans (
+            run_id INTEGER PRIMARY KEY REFERENCES runs(id),
+            config_json TEXT NOT NULL,
+            parameters_json TEXT NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS ui_prefs (
@@ -202,6 +209,62 @@ class StateDB:
     # ------------------------------------------------------------------
     # Run history CRUD
     # ------------------------------------------------------------------
+
+    def plan_sweep(self, group: str, configs: list[tuple[str, dict[str, Any], RunConfig]]) -> list[int]:
+        """Register every variant in one transaction before dispatching work."""
+        if not group.strip() or not configs:
+            raise ValueError("A sweep needs a group name and at least one variant")
+        ids = []
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM runs WHERE sweep_group_id=?", (group,)).fetchone():
+                raise ValueError("Sweep group already exists")
+            for index, (name, params, config) in enumerate(configs):
+                cursor = conn.execute(
+                    """INSERT INTO runs (run_name, experiment_id, status, run_dir, created_at,
+                       metrics_json, stages_json, sweep_group_id)
+                       VALUES (?, ?, 'queued', ?, ?, '{}', '[]', ?)""",
+                    (name, experiment_id(config), f"pending://{group}/{index}", _utc_now_iso(), group),
+                )
+                conn.execute(
+                    "INSERT INTO sweep_plans VALUES (?, ?, ?)",
+                    (cursor.lastrowid, config.model_dump_json(), json.dumps(params, default=str)),
+                )
+                ids.append(cursor.lastrowid)
+        return ids
+
+    def start_variant(self, run_id: int) -> None:
+        with self._connect() as conn:
+            updated = conn.execute("UPDATE runs SET status='running' WHERE id=? AND status='queued'", (run_id,))
+            if updated.rowcount != 1:
+                raise RuntimeError("Sweep variant is not queued")
+
+    def finish_variant(self, run_id: int, summary: RunSummary) -> None:
+        with self._connect() as conn:
+            updated = conn.execute(
+                """UPDATE runs SET status=?, run_dir=?, finished_at=?, metrics_json=?, stages_json=?, error=?
+                   WHERE id=? AND sweep_group_id=? AND status='running'""",
+                (
+                    summary.status,
+                    summary.run_dir,
+                    summary.finished_at,
+                    json.dumps(summary.metrics),
+                    json.dumps(summary.stages),
+                    summary.error,
+                    run_id,
+                    summary.sweep_group_id,
+                ),
+            )
+            if updated.rowcount != 1:
+                raise RuntimeError("Sweep variant is not running")
+
+    def fail_variant(self, run_id: int, message: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """UPDATE runs SET status='error', finished_at=?, error=?
+                   WHERE id=? AND status IN ('queued', 'running')""",
+                (_utc_now_iso(), message, run_id),
+            )
 
     def save_run(self, summary: RunSummary) -> int:
         with self._connect() as conn:
@@ -405,7 +468,7 @@ class StateDB:
     def list_runs_by_sweep_group(self, group_id: str) -> list[RunSummary]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM runs WHERE sweep_group_id = ? ORDER BY created_at ASC",
+                "SELECT * FROM runs WHERE sweep_group_id = ? ORDER BY created_at ASC, id ASC",
                 (group_id,),
             ).fetchall()
         return [RunSummary.from_row(row) for row in rows]

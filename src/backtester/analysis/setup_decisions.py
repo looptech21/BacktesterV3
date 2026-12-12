@@ -5,7 +5,8 @@ Builds deterministic artifacts that explain why setup candidates were taken or n
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import math
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +15,7 @@ from backtester.io_utils import read_json, write_json
 SETUP_DECISIONS_FILE = "setup_decisions.json"
 SETUP_DECISION_SUMMARY_FILE = "setup_decision_summary.json"
 SCANNER_REJECTIONS_FILE = "scanner_rejections.json"
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = "1.1.0"
 
 CANDIDATE_EVENT_TYPES = {"candidate_created", "entry_submitted", "entry_rejected", "entry_warning"}
 
@@ -209,7 +210,10 @@ def _get_or_create_candidate(
     candidates_by_fallback: dict[str, dict[str, Any]],
     identity: dict[str, Any],
 ) -> dict[str, Any]:
-    candidate = candidates_by_key.get(identity["candidate_key"]) or candidates_by_fallback.get(identity["fallback_key"])
+    candidate = candidates_by_key.get(identity["candidate_key"])
+    fallback = candidates_by_fallback.get(identity["fallback_key"])
+    if not candidate and fallback and (not fallback["setup_lot_id"] or not identity["setup_lot_id"]):
+        candidate = fallback
     if candidate is None:
         candidate = {
             "candidate_key": identity["candidate_key"],
@@ -224,6 +228,9 @@ def _get_or_create_candidate(
             "rejection_events": [],
             "submission_count": 0,
             "entry_fill_count": 0,
+            "entry_order_ids": set(),
+            "entry_fill_indices": [],
+            "linked_trades": [],
             "first_event_ts_utc": "",
             "last_event_ts_utc": "",
         }
@@ -308,10 +315,15 @@ def build_setup_decision_rows(
                 }
             )
 
-    for fill in fills:
+    by_order: dict[int, dict[str, Any]] = {}
+    exit_indices: dict[tuple[int, int], list[int]] = {}
+    for index, fill in enumerate(fills):
         if not isinstance(fill, dict):
             continue
+        order_id = _safe_int(fill.get("order_id"))
         if _norm_text(fill.get("role")).lower() != "entry":
+            event_id = _safe_int(fill.get("order_event_id"))
+            exit_indices.setdefault((order_id, event_id), []).append(index)
             continue
         identity = _identity(fill)
         if identity is None:
@@ -322,6 +334,10 @@ def build_setup_decision_rows(
             identity=identity,
         )
         candidate["entry_fill_count"] = int(candidate.get("entry_fill_count", 0)) + 1
+        candidate["entry_fill_indices"].append(index)
+        if order_id:
+            candidate["entry_order_ids"].add(order_id)
+            by_order[order_id] = candidate
         fill_ts = _ts_text(fill.get("fill_ts_utc"))
         if fill_ts:
             if not candidate["first_event_ts_utc"]:
@@ -333,19 +349,16 @@ def build_setup_decision_rows(
             else:
                 candidate["last_event_ts_utc"] = _pick_latest(candidate["last_event_ts_utc"], fill_ts)
 
-    trade_index: dict[str, dict[str, Any]] = {}
     for trade in trades:
         if not isinstance(trade, dict):
             continue
-        identity = _identity(trade)
-        if identity is None:
-            continue
-        payload = {
-            "linked_trade_id": _norm_text(trade.get("trade_id")),
-            "linked_trade_pnl_net": trade.get("pnl_net"),
-        }
-        trade_index.setdefault(identity["candidate_key"], payload)
-        trade_index.setdefault(identity["fallback_key"], payload)
+        candidate = by_order.get(_safe_int(trade.get("entry_order_id")))
+        if candidate is None and (identity := _identity(trade)):
+            candidate = candidates_by_key.get(identity["candidate_key"]) or candidates_by_fallback.get(
+                identity["fallback_key"]
+            )
+        if candidate:
+            candidate["linked_trades"].append(trade)
 
     rows: list[dict[str, Any]] = []
     status_counts = {"taken": 0, "rejected": 0, "submitted_unfilled": 0, "not_triggered": 0}
@@ -354,7 +367,12 @@ def build_setup_decision_rows(
 
     for candidate in sorted(
         candidates_by_key.values(),
-        key=lambda c: (str(c.get("trade_day", "")), str(c.get("symbol", "")), str(c.get("setup_type", "")), int(c.get("entry_stage", 0))),
+        key=lambda c: (
+            str(c.get("trade_day", "")),
+            str(c.get("symbol", "")),
+            str(c.get("setup_type", "")),
+            int(c.get("entry_stage", 0)),
+        ),
     ):
         rejection_events = list(candidate.get("rejection_events", []))
         final_rejection: dict[str, Any] | None = None
@@ -380,7 +398,11 @@ def build_setup_decision_rows(
             status = "rejected"
             reason_code = _norm_text((final_rejection or {}).get("reason_code")).upper()
             reason_message = _norm_text((final_rejection or {}).get("message"))
-            evidence = (final_rejection or {}).get("evidence") if isinstance((final_rejection or {}).get("evidence"), dict) else {}
+            evidence = (
+                (final_rejection or {}).get("evidence")
+                if isinstance((final_rejection or {}).get("evidence"), dict)
+                else {}
+            )
         elif submission_count > 0:
             status = "submitted_unfilled"
             reason_code = "ENTRY_SUBMITTED_UNFILLED"
@@ -399,7 +421,14 @@ def build_setup_decision_rows(
             by_setup = reason_counts_by_setup.setdefault(setup_type, {})
             by_setup[reason_code] = int(by_setup.get(reason_code, 0)) + 1
 
-        linked = trade_index.get(str(candidate.get("candidate_key", ""))) or trade_index.get(str(candidate.get("fallback_key", "")))
+        linked = candidate["linked_trades"]
+        trade_ids = [_norm_text(t.get("trade_id")) for t in linked]
+        exits = {(_safe_int(t.get("exit_order_id")), _safe_int(t.get("exit_order_event_id"))) for t in linked}
+        pnl = (
+            math.fsum(t["pnl_net"] for t in linked)
+            if linked and all(isinstance(t.get("pnl_net"), (int, float)) for t in linked)
+            else None
+        )
 
         rows.append(
             {
@@ -420,8 +449,13 @@ def build_setup_decision_rows(
                 "entry_fill_count": entry_fill_count,
                 "first_event_ts_utc": str(candidate.get("first_event_ts_utc", "")),
                 "last_event_ts_utc": str(candidate.get("last_event_ts_utc", "")),
-                "linked_trade_id": "" if not linked else str(linked.get("linked_trade_id", "")),
-                "linked_trade_pnl_net": None if not linked else linked.get("linked_trade_pnl_net"),
+                "entry_order_ids": sorted(candidate["entry_order_ids"]),
+                "exit_order_ids": sorted({order_id for order_id, _ in exits if order_id}),
+                "entry_fill_indices": candidate["entry_fill_indices"],
+                "exit_fill_indices": sorted(i for key in exits for i in exit_indices.get(key, [])),
+                "linked_trade_ids": trade_ids,
+                "linked_trade_id": trade_ids[0] if len(trade_ids) == 1 else "",
+                "linked_trade_pnl_net": pnl,
                 "evidence": evidence,
             }
         )
@@ -435,7 +469,7 @@ def build_setup_decision_rows(
 
     summary = {
         "schema_version": SCHEMA_VERSION,
-        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "generated_at_utc": datetime.now(UTC).isoformat(),
         "total_candidates": len(rows),
         "status_counts": status_counts,
         "reason_counts": dict(sorted(reason_counts.items())),
@@ -443,32 +477,19 @@ def build_setup_decision_rows(
         "scanner_rejection_counts": dict(sorted(scanner_rejection_counts.items())),
     }
 
-    scanner_rejections.sort(key=lambda r: (str(r.get("trade_day", "")), str(r.get("symbol", "")), str(r.get("reason_code", ""))))
+    scanner_rejections.sort(
+        key=lambda r: (str(r.get("trade_day", "")), str(r.get("symbol", "")), str(r.get("reason_code", "")))
+    )
     return rows, summary, scanner_rejections
 
 
-def build_and_persist_setup_decision_artifacts(run_dir: Path) -> dict[str, Any]:
+def _build_setup_decision_artifacts(run_dir: Path) -> dict[str, Any]:
     run_path = Path(run_dir)
     setup_trace_path = run_path / "setup_trace.json"
     fills_path = run_path / "lean_fills_normalized.json"
     trades_path = run_path / "trades.json"
 
-    if not setup_trace_path.exists():
-        return {
-            "setup_decisions": [],
-            "setup_decision_summary": {
-                "schema_version": SCHEMA_VERSION,
-                "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-                "total_candidates": 0,
-                "status_counts": {"taken": 0, "rejected": 0, "submitted_unfilled": 0, "not_triggered": 0},
-                "reason_counts": {},
-                "reason_counts_by_setup": {},
-                "scanner_rejection_counts": {},
-            },
-            "scanner_rejections": [],
-        }
-
-    setup_trace = read_json(setup_trace_path)
+    setup_trace = read_json(setup_trace_path) if setup_trace_path.exists() else []
     fills = read_json(fills_path) if fills_path.exists() else []
     trades = read_json(trades_path) if trades_path.exists() else []
 
@@ -481,10 +502,6 @@ def build_and_persist_setup_decision_artifacts(run_dir: Path) -> dict[str, Any]:
 
     setup_decisions, setup_decision_summary, scanner_rejections = build_setup_decision_rows(setup_trace, fills, trades)
 
-    write_json(run_path / SETUP_DECISIONS_FILE, setup_decisions)
-    write_json(run_path / SETUP_DECISION_SUMMARY_FILE, setup_decision_summary)
-    write_json(run_path / SCANNER_REJECTIONS_FILE, scanner_rejections)
-
     return {
         "setup_decisions": setup_decisions,
         "setup_decision_summary": setup_decision_summary,
@@ -492,7 +509,16 @@ def build_and_persist_setup_decision_artifacts(run_dir: Path) -> dict[str, Any]:
     }
 
 
+def build_and_persist_setup_decision_artifacts(run_dir: Path) -> dict[str, Any]:
+    artifacts = _build_setup_decision_artifacts(run_dir)
+    write_json(run_dir / SETUP_DECISIONS_FILE, artifacts["setup_decisions"])
+    write_json(run_dir / SETUP_DECISION_SUMMARY_FILE, artifacts["setup_decision_summary"])
+    write_json(run_dir / SCANNER_REJECTIONS_FILE, artifacts["scanner_rejections"])
+    return artifacts
+
+
 def load_or_build_setup_decision_artifacts(run_dir: Path) -> dict[str, Any]:
+    """Inspect a saved run. Recreate missing or legacy links in memory only."""
     run_path = Path(run_dir)
     decisions_path = run_path / SETUP_DECISIONS_FILE
     summary_path = run_path / SETUP_DECISION_SUMMARY_FILE
@@ -504,6 +530,11 @@ def load_or_build_setup_decision_artifacts(run_dir: Path) -> dict[str, Any]:
             summary = read_json(summary_path)
             scanner = read_json(scanner_path)
             if isinstance(decisions, list) and isinstance(summary, dict) and isinstance(scanner, list):
+                if summary.get("schema_version") != SCHEMA_VERSION and all(
+                    (run_path / name).exists()
+                    for name in ("setup_trace.json", "lean_fills_normalized.json", "trades.json")
+                ):
+                    return _build_setup_decision_artifacts(run_path)
                 return {
                     "setup_decisions": decisions,
                     "setup_decision_summary": summary,
@@ -512,19 +543,4 @@ def load_or_build_setup_decision_artifacts(run_dir: Path) -> dict[str, Any]:
         except Exception:
             pass
 
-    if (run_path / "setup_trace.json").exists():
-        return build_and_persist_setup_decision_artifacts(run_path)
-
-    return {
-        "setup_decisions": [],
-        "setup_decision_summary": {
-            "schema_version": SCHEMA_VERSION,
-            "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-            "total_candidates": 0,
-            "status_counts": {"taken": 0, "rejected": 0, "submitted_unfilled": 0, "not_triggered": 0},
-            "reason_counts": {},
-            "reason_counts_by_setup": {},
-            "scanner_rejection_counts": {},
-        },
-        "scanner_rejections": [],
-    }
+    return _build_setup_decision_artifacts(run_path)

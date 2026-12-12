@@ -215,7 +215,7 @@ def test_convert_parquet_to_lean_feed_scope_filters_and_invalidates_signature(tm
 
     cfg_rth = ConversionConfig(
         parquet_root=parquet_root,
-        lean_data_root=cfg_full.lean_data_root,
+        lean_data_root=tmp_path / "lean_data_rth",
         cache_root=cfg_full.cache_root,
         tickers=["TSLA"],
         start_date=cfg_full.start_date,
@@ -233,9 +233,11 @@ def test_convert_parquet_to_lean_feed_scope_filters_and_invalidates_signature(tm
     assert report_rth.converted_files == 1
     assert report_rth.skipped_files == 0
 
+    assert _read_zip_rows(zip_path) == rows_full
+    zip_path = cfg_rth.lean_data_root / zip_path.relative_to(cfg_full.lean_data_root)
     rows_rth = _read_zip_rows(zip_path)
     assert len(rows_rth) == 1
-    assert rows_rth[0][0] == 34_200_000
+    assert rows_rth[0][0] == 34_440_000  # minute from 09:34 to 09:35
 
     meta_payload = json.loads(Path(f"{zip_path}.meta.json").read_text(encoding="utf-8"))
     assert meta_payload["lean_feed_scope"] == "rth"

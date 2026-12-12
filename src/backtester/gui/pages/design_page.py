@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from nicegui import events, ui
@@ -12,7 +13,6 @@ from nicegui import events, ui
 from backtester.config import RunConfig, SweepConfig, SweepGridConfig, load_run_config
 from backtester.gui.pages.scenario_model import (
     DEFAULT_NAME_TEMPLATE,
-    GROUP_ORDER,
     MAX_COMBOS,
     SCENARIO_FIELD_SPECS,
     SECTION_ORDER,
@@ -36,8 +36,6 @@ from backtester.gui.pages.scenario_model import (
     format_value,
     get_nested,
     guard_errors_for_rows,
-    has_any_sweep_values as _has_any_sweep_values,
-    load_row_states_from_payload,
     mode_badge_classes,
     normalize_multi_select_value,
     option_tokens_map,
@@ -49,7 +47,9 @@ from backtester.gui.pages.scenario_model import (
     serialize_row_states,
     sync_rows_from_baseline_to_lock,
     validate_name_template,
+    validated_scenario,
 )
+from backtester.gui.pages.scenario_model import has_any_sweep_values as _has_any_sweep_values
 from backtester.gui.services.backtest_service import BacktestService
 from backtester.gui.services.config_service import ConfigService
 from backtester.gui.state import AppState
@@ -132,18 +132,30 @@ def render_design_page(
         with ui.card().classes("w-full"):
             ui.label("Workflow").classes("text-lg font-semibold")
             with ui.row().classes("w-full gap-2"):
-                ui.button("1) Sources", on_click=lambda: ui.run_javascript(
-                    "document.getElementById('step-sources')?.scrollIntoView({behavior:'smooth', block:'start'});"
-                )).props("outline")
-                ui.button("2) Scenario Panel", on_click=lambda: ui.run_javascript(
-                    "document.getElementById('step-scenario')?.scrollIntoView({behavior:'smooth', block:'start'});"
-                )).props("outline")
-                ui.button("3) Preview", on_click=lambda: ui.run_javascript(
-                    "document.getElementById('step-preview')?.scrollIntoView({behavior:'smooth', block:'start'});"
-                )).props("outline")
-                ui.button("4) Run", on_click=lambda: ui.run_javascript(
-                    "document.getElementById('step-run')?.scrollIntoView({behavior:'smooth', block:'start'});"
-                )).props("outline")
+                ui.button(
+                    "1) Sources",
+                    on_click=lambda: ui.run_javascript(
+                        "document.getElementById('step-sources')?.scrollIntoView({behavior:'smooth', block:'start'});"
+                    ),
+                ).props("outline")
+                ui.button(
+                    "2) Scenario Panel",
+                    on_click=lambda: ui.run_javascript(
+                        "document.getElementById('step-scenario')?.scrollIntoView({behavior:'smooth', block:'start'});"
+                    ),
+                ).props("outline")
+                ui.button(
+                    "3) Preview",
+                    on_click=lambda: ui.run_javascript(
+                        "document.getElementById('step-preview')?.scrollIntoView({behavior:'smooth', block:'start'});"
+                    ),
+                ).props("outline")
+                ui.button(
+                    "4) Run",
+                    on_click=lambda: ui.run_javascript(
+                        "document.getElementById('step-run')?.scrollIntoView({behavior:'smooth', block:'start'});"
+                    ),
+                ).props("outline")
 
         sources_card = ui.card().classes("w-full")
         sources_card.props("id=step-sources")
@@ -163,26 +175,25 @@ def render_design_page(
                         "min-w-[420px]"
                     )
                     load_source_button = ui.button("Load Base Config", icon="download").props("color=primary")
+                    restore_draft_button = ui.button("Restore draft", icon="restore")
                     qm_preset_button = ui.button("Load Official QM Preset", icon="star").props("color=secondary")
                 base_status = ui.label("Using current session config.").classes("text-slate-500")
 
-            with ui.card().classes("w-full"):
-                with ui.row().classes("w-full items-end gap-3"):
-                    saved_select = ui.select(label="Saved Configs", options={}).classes("min-w-[320px]")
-                    save_name = ui.input("Save Config Name", value=initial_config.run_name).classes("min-w-[220px]")
-                    ui.space()
-                    refresh_saved_button = ui.button("Refresh").props("flat")
-                    load_saved_button = ui.button("Load Config").props("color=primary")
-                    save_button = ui.button("Save Config").props("color=secondary")
+            with ui.card().classes("w-full"), ui.row().classes("w-full items-end gap-3"):
+                saved_select = ui.select(label="Saved Configs", options={}).classes("min-w-[320px]")
+                save_name = ui.input("Save Config Name", value=initial_config.run_name).classes("min-w-[220px]")
+                ui.space()
+                refresh_saved_button = ui.button("Refresh").props("flat")
+                load_saved_button = ui.button("Load Config").props("color=primary")
+                save_button = ui.button("Save Config").props("color=secondary")
 
-            with ui.card().classes("w-full"):
-                with ui.row().classes("w-full items-end gap-3"):
-                    scenario_select = ui.select(label="Saved Scenarios", options={}).classes("min-w-[320px]")
-                    scenario_name = ui.input("Save Scenario Name", value="scenario_plan").classes("min-w-[220px]")
-                    ui.space()
-                    refresh_scenarios_button = ui.button("Refresh").props("flat")
-                    load_scenario_button = ui.button("Load Scenario").props("color=primary")
-                    save_scenario_button = ui.button("Save Scenario").props("color=secondary")
+            with ui.card().classes("w-full"), ui.row().classes("w-full items-end gap-3"):
+                scenario_select = ui.select(label="Saved Scenarios", options={}).classes("min-w-[320px]")
+                scenario_name = ui.input("Save Scenario Name", value="scenario_plan").classes("min-w-[220px]")
+                ui.space()
+                refresh_scenarios_button = ui.button("Refresh").props("flat")
+                load_scenario_button = ui.button("Load Scenario").props("color=primary")
+                save_scenario_button = ui.button("Save Scenario").props("color=secondary")
 
         scenario_card = ui.card().classes("w-full")
         scenario_card.props("id=step-scenario")
@@ -267,54 +278,30 @@ def render_design_page(
             return
         state.db.save_sweep_draft(_current_draft_key(), payload)
 
-    def _restore_state_from_payload(payload: dict[str, Any]) -> None:
-        if str(payload.get("schema_version") or "") != "3.0.0":
-            return
+    def _restore_state_from_payload(payload: dict[str, Any]) -> bool:
+        try:
+            replacement = validated_scenario(payload)
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            ui.notify(f"Load failed. Active settings unchanged. {exc}", type="negative")
+            return False
+        page_state.update(replacement)
+        state.set_current_config(replacement["base_config"])
+        source_mode_select.value = replacement["base_source_mode"]
+        name_template_input.value = payload["name_template"]
+        name_template_input.update()
+        _set_generated_batch(None)
+        preview_table.rows = []
+        preview_table.update()
+        _render_rows()
+        _refresh_combo_hint()
+        return True
 
-        base_raw = payload.get("base_config")
-        if isinstance(base_raw, dict):
-            try:
-                base_config = RunConfig.model_validate(base_raw)
-            except Exception:
-                base_config = None
-            if isinstance(base_config, RunConfig):
-                page_state["base_config"] = base_config
-                state.set_current_config(base_config)
-                page_state["base_config_fingerprint"] = config_fingerprint(base_config)
-                page_state["row_states"] = default_row_states(base_config)
-                page_state["single_values"] = build_empty_single_values(base_config)
-
-        base_config = page_state.get("base_config")
-        if isinstance(base_config, RunConfig):
-            page_state["row_states"] = load_row_states_from_payload(config=base_config, payload=payload)
-
-            single_values = page_state.get("single_values")
-            if isinstance(single_values, dict):
-                raw_single = payload.get("single_values")
-                if isinstance(raw_single, dict):
-                    for spec in SCENARIO_FIELD_SPECS:
-                        if spec.sweep_enabled:
-                            continue
-                        if spec.path not in raw_single:
-                            continue
-                        try:
-                            single_values[spec.path] = coerce_param_value(
-                                spec,
-                                raw_single[spec.path],
-                                allowed_values=spec.allowed_values,
-                            )
-                        except Exception:
-                            continue
-
-        template_from_payload = payload.get("name_template")
-        if isinstance(template_from_payload, str) and template_from_payload.strip():
-            name_template_input.value = template_from_payload
-            name_template_input.update()
-
-        source_mode = payload.get("base_source_mode")
-        if isinstance(source_mode, str) and source_mode in {"current", "recent", "yaml"}:
-            page_state["base_source_mode"] = source_mode
-            source_mode_select.value = source_mode
+    def _restore_draft() -> None:
+        draft = state.db.load_sweep_draft(_current_draft_key())
+        if draft is None:
+            ui.notify("No draft for this configuration", type="warning")
+        elif _restore_state_from_payload(draft):
+            base_status.text = "Restored draft"
 
     def _refresh_combo_hint() -> None:
         row_states = page_state.get("row_states", {})
@@ -429,10 +416,13 @@ def render_design_page(
                             options = effective_row_options(spec, baseline_value=base_value, row_state=row_state)
                             selected = selected_values_from_row_state(spec, row_state, allowed_values=options)
                             apply_selected_values_to_row_state(spec, row_state, selected, allowed_values=options)
-                            mode, mode_label, _count = derive_mode_label_and_count(spec, row_state, allowed_values=options)
+                            mode, mode_label, _count = derive_mode_label_and_count(
+                                spec, row_state, allowed_values=options
+                            )
 
                             ui.label(mode_label).classes(
-                                f"min-w-[120px] mt-1 text-xs font-semibold px-3 py-1 rounded-full {mode_badge_classes(mode)}"
+                                "min-w-[120px] mt-1 text-xs font-semibold px-3 py-1 rounded-full "
+                                f"{mode_badge_classes(mode)}"
                             )
 
                             option_tokens, decode_map = option_tokens_map(options)
@@ -466,13 +456,17 @@ def render_design_page(
                                     ui.notify(str(exc), type="warning")
                                 _on_state_changed(rerender_rows=True)
 
-                            selector = ui.select(
-                                options=option_tokens,
-                                value=selected_tokens,
-                                multiple=True,
-                                label="Values",
-                                on_change=_on_values_change,
-                            ).classes("flex-grow min-w-[360px]").props("dense options-dense use-chips clearable")
+                            selector = (
+                                ui.select(
+                                    options=option_tokens,
+                                    value=selected_tokens,
+                                    multiple=True,
+                                    label="Values",
+                                    on_change=_on_values_change,
+                                )
+                                .classes("flex-grow min-w-[360px]")
+                                .props("dense options-dense use-chips clearable")
+                            )
                             if spec.lock_only:
                                 selector.props("max-values=1")
 
@@ -499,6 +493,7 @@ def render_design_page(
             {
                 "group_id": row["group_id"],
                 "runs": row["run_count"],
+                "status": "Complete" if row["ok_count"] == row["run_count"] else "Incomplete",
                 "ok": row["ok_count"],
                 "error": row["error_count"],
                 "skipped": row["skipped_count"],
@@ -509,6 +504,7 @@ def render_design_page(
         selected_group: dict[str, str | None] = {"value": None}
 
         with history_container:
+
             def _on_history_select(e: events.TableSelectionEventArguments) -> None:
                 picked = e.selection[0] if e.selection else None
                 selected_group["value"] = None if not picked else str(picked.get("group_id") or "") or None
@@ -516,6 +512,7 @@ def render_design_page(
             ui.table(
                 columns=[
                     {"name": "group_id", "label": "Sweep Group", "field": "group_id"},
+                    {"name": "status", "label": "Status", "field": "status"},
                     {"name": "runs", "label": "Runs", "field": "runs"},
                     {"name": "ok", "label": "OK", "field": "ok"},
                     {"name": "error", "label": "Error", "field": "error"},
@@ -553,23 +550,25 @@ def render_design_page(
         page_state["base_source_mode"] = source_mode
         page_state["base_source_ref"] = source_ref
 
-        draft = state.db.load_sweep_draft(_current_draft_key())
-        if isinstance(draft, dict) and str(draft.get("schema_version") or "") == "3.0.0":
-            _restore_state_from_payload(draft)
-
+        name_template_input.value = DEFAULT_NAME_TEMPLATE
         base_status.text = f"Loaded base config from: {source_label}"
         _set_generated_batch(None)
         preview_table.rows = []
         preview_table.update()
         _render_rows()
         _refresh_combo_hint()
-        _persist_draft()
 
-    def _build_named_scenarios() -> tuple[list[tuple[str, dict[str, Any], RunConfig]], dict[str, list[Any]], int, list[str]]:
+    def _build_named_scenarios() -> tuple[
+        list[tuple[str, dict[str, Any], RunConfig]], dict[str, list[Any]], int, list[str]
+    ]:
         base_config = page_state.get("base_config")
         row_states = page_state.get("row_states")
         single_values = page_state.get("single_values")
-        if not isinstance(base_config, RunConfig) or not isinstance(row_states, dict) or not isinstance(single_values, dict):
+        if (
+            not isinstance(base_config, RunConfig)
+            or not isinstance(row_states, dict)
+            or not isinstance(single_values, dict)
+        ):
             raise RuntimeError("Load a base config first")
 
         template = str(name_template_input.value or "").strip()
@@ -771,10 +770,7 @@ def render_design_page(
 
     def _refresh_saved_options() -> None:
         items = config_service.list_saved_configs()
-        saved_select.options = {
-            str(item["id"]): f"{item['name']} - {item['updated_at'][:19]}"
-            for item in items
-        }
+        saved_select.options = {str(item["id"]): f"{item['name']} - {item['updated_at'][:19]}" for item in items}
         saved_select.update()
 
     def _on_load_saved_config() -> None:
@@ -799,7 +795,11 @@ def render_design_page(
         base_config = page_state.get("base_config")
         row_states = page_state.get("row_states")
         single_values = page_state.get("single_values")
-        if not isinstance(base_config, RunConfig) or not isinstance(row_states, dict) or not isinstance(single_values, dict):
+        if (
+            not isinstance(base_config, RunConfig)
+            or not isinstance(row_states, dict)
+            or not isinstance(single_values, dict)
+        ):
             ui.notify("Base config is not ready", type="warning")
             return
 
@@ -820,10 +820,7 @@ def render_design_page(
 
     def _refresh_saved_scenarios() -> None:
         items = state.db.list_saved_scenarios()
-        scenario_select.options = {
-            str(item["id"]): f"{item['name']} - {item['updated_at'][:19]}"
-            for item in items
-        }
+        scenario_select.options = {str(item["id"]): f"{item['name']} - {item['updated_at'][:19]}" for item in items}
         scenario_select.update()
 
     def _on_save_scenario() -> None:
@@ -833,6 +830,7 @@ def render_design_page(
             return
         try:
             payload = _serialize_scenario_payload()
+            validated_scenario(payload)
             state.db.save_scenario(name, payload)
         except Exception as exc:
             ui.notify(f"Save scenario failed: {exc}", type="negative")
@@ -856,13 +854,9 @@ def render_design_page(
             ui.notify("Saved scenario schema is not supported", type="warning")
             return
 
-        _restore_state_from_payload(payload)
-        _set_generated_batch(None)
-        preview_table.rows = []
-        preview_table.update()
-        _render_rows()
-        _refresh_combo_hint()
-        _persist_draft()
+        if not _restore_state_from_payload(payload):
+            return
+        base_status.text = "Loaded saved scenario"
         ui.notify("Scenario loaded", type="positive")
 
     # Event wiring
@@ -877,6 +871,7 @@ def render_design_page(
 
     refresh_scenarios_button.on("click", lambda _e=None: _refresh_saved_scenarios())
     save_scenario_button.on("click", lambda _e=None: _on_save_scenario())
+    restore_draft_button.on("click", lambda _e=None: _restore_draft())
     load_scenario_button.on("click", lambda _e=None: _on_load_scenario())
 
     name_template_input.on("update:model-value", lambda _e=None: _on_name_template_change())

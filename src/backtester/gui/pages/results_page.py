@@ -116,6 +116,8 @@ def _prepare_setup_decision_rows(decisions: list[dict[str, Any]]) -> list[dict[s
         row["final_reason_label"] = str(row.get("final_reason_label", ""))
         row["final_reason_group"] = str(row.get("final_reason_group", ""))
         row["final_reason_message"] = str(row.get("final_reason_message", ""))
+        if row.get("linked_trade_ids"):
+            row["linked_trade_id"] = ", ".join(row["linked_trade_ids"])
         linked_pnl = row.get("linked_trade_pnl_net")
         row["linked_trade_pnl_net"] = "" if linked_pnl in (None, "") else _fmt_number(linked_pnl)
         rows.append(row)
@@ -219,6 +221,26 @@ def filter_scanner_rejection_rows(
     return out
 
 
+def _execution_tables(artifacts: dict[str, Any]) -> None:
+    for key, label, fields in (
+        ("fills", "Executions", (
+            "symbol", "order_id", "order_event_id", "fill_ts_utc", "side", "qty", "fill_price", "fee", "slippage",
+        )),
+        ("open_lots", "Open lots", (
+            "symbol", "entry_order_id", "entry_order_event_id", "entry_price", "remaining_qty", "remaining_entry_fee",
+        )),
+    ):
+        rows = artifacts.get(key)
+        if isinstance(rows, list) and rows:
+            with ui.expansion(f"{label} ({len(rows)})").classes("w-full"):
+                ui.table(
+                    columns=[{"name": k, "label": k.replace("_", " ").title(), "field": k} for k in fields],
+                    rows=[dict(row, _index=i) for i, row in enumerate(rows)],
+                    row_key="_index",
+                    pagination=20,
+                ).classes("w-full")
+
+
 def render_results_page(state: AppState, backtest_service: BacktestService) -> None:
     job_id_hint = _query_param("job_id")
     run_id_hint = _query_param("run_id")
@@ -229,6 +251,7 @@ def render_results_page(state: AppState, backtest_service: BacktestService) -> N
         ui.label("Inspect metrics, equity curve, fills, and pipeline stage outcomes.").classes("text-slate-500")
 
         run_select = ui.select(label="Run", options={}).classes("min-w-[420px]")
+        quality_container = ui.column().classes("w-full")
         metrics_cards = MetricsCards()
         progress = PipelineProgress()
         chart_container = ui.column().classes("w-full")
@@ -240,7 +263,7 @@ def render_results_page(state: AppState, backtest_service: BacktestService) -> N
         def refresh_run_options() -> dict[str, str]:
             runs = backtest_service.list_runs(limit=300)
             options = {
-                str(item.id): f"{item.run_name} ({item.status})"
+                str(item.id): f"#{item.id} {item.run_name} ({item.status})"
                 for item in runs
                 if item.id is not None
             }
@@ -255,8 +278,19 @@ def render_results_page(state: AppState, backtest_service: BacktestService) -> N
                 return
 
             state.set_selected_run_id(run_id)
-            artifacts = backtest_service.load_run_artifacts(Path(summary.run_dir))
-            metrics = artifacts.get("metrics", {}) or summary.metrics
+            artifacts = backtest_service.load_run_artifacts(Path(summary.run_dir)) if summary.run_dir else {}
+            metrics = dict(artifacts.get("metrics") or summary.metrics or {})
+            quality_container.clear()
+            quality = metrics.get("quality_status", "unverified")
+            with quality_container, ui.card().classes("w-full"):
+                ui.label(f"Run {summary.status} · Quality {quality}").classes("text-lg font-semibold")
+                if summary.error:
+                    ui.label(summary.error).classes("text-red-600")
+                for reason in metrics.get("quality_reasons", []):
+                    if reason != summary.error:
+                        ui.label(reason)
+                if quality == "unverified":
+                    ui.label("Historical report without verification. Excluded from comparison.")
             trades = artifacts.get("trades", [])
             if not isinstance(trades, list):
                 trades = []
@@ -280,34 +314,26 @@ def render_results_page(state: AppState, backtest_service: BacktestService) -> N
                 scanner_rejections_raw = []
             scanner_rejections = _prepare_scanner_rejection_rows(scanner_rejections_raw)
 
-            if "starting_balance" not in metrics:
-                initial_cash = (
-                    (run_config.get("execution") or {}).get("initial_cash")
-                    if isinstance(run_config, dict)
-                    else None
-                )
-                metrics["starting_balance"] = _safe_float(initial_cash, 0.0)
-            if "max_drawdown_pct" not in metrics:
-                starting_balance = _safe_float(metrics.get("starting_balance"), 0.0)
-                drawdown = _safe_float(metrics.get("max_drawdown"), 0.0)
-                metrics["max_drawdown_pct"] = (drawdown / starting_balance) if starting_balance > 0 else 0.0
-
+            metrics.setdefault("starting_balance", (run_config.get("execution") or {}).get("initial_cash"))
             metrics_cards.set_metrics(metrics)
             progress.set_from_stages(stages)
 
             chart_container.clear()
             curve = metrics.get("equity_curve", [])
+            dates = metrics.get("equity_dates")
             with chart_container, ui.card().classes("w-full"):
-                ui.label("Equity Curve (cumulative PnL)").classes("text-lg font-semibold")
-                if curve:
-                    y_values = [_safe_float(v) for v in curve]
+                title = "Daily portfolio equity (USD)" if dates else "Historical cumulative realized PnL"
+                if curve and any(v is not None for v in curve):
+                    ui.label(title).classes("text-lg font-semibold")
                     fig = go.Figure()
                     fig.add_trace(
                         go.Scatter(
-                            x=list(range(1, len(y_values) + 1)),
-                            y=y_values,
-                            mode="lines",
-                            name="PnL",
+                            x=dates or list(range(1, len(curve) + 1)),
+                            y=curve,
+                            mode="lines+markers",
+                            marker={"size": 3},
+                            connectgaps=False,
+                            name=title,
                         )
                     )
                     fig.update_layout(height=320, margin=dict(l=20, r=20, t=30, b=20))
@@ -318,7 +344,8 @@ def render_results_page(state: AppState, backtest_service: BacktestService) -> N
             trades_container.clear()
             inspection_panel.set_context(run_config, trades)
             with trades_container, ui.card().classes("w-full"):
-                ui.label(f"Trades ({len(trades)})").classes("text-lg font-semibold")
+                _execution_tables(artifacts)
+                ui.label(f"Matched lots ({len(trades)})").classes("text-lg font-semibold")
                 if trades:
                     rows = _prepare_trade_rows(trades)
                     rows_by_id = {str(row["_trade_row_id"]): row for row in rows}
@@ -332,6 +359,9 @@ def render_results_page(state: AppState, backtest_service: BacktestService) -> N
                     table = ui.table(
                         columns=[
                             {"name": "trade_id", "label": "Trade ID", "field": "trade_id"},
+                            {"name": "entry_order_id", "label": "Entry order", "field": "entry_order_id"},
+                            {"name": "exit_order_id", "label": "Exit order", "field": "exit_order_id"},
+                            {"name": "qty", "label": "Shares", "field": "qty"},
                             {"name": "symbol", "label": "Symbol", "field": "symbol"},
                             {"name": "setup_type", "label": "Setup", "field": "setup_type"},
                             {"name": "entry_fill_ts_utc", "label": "Entry TS", "field": "entry_fill_ts_utc"},
@@ -365,7 +395,7 @@ def render_results_page(state: AppState, backtest_service: BacktestService) -> N
             setup_decisions_container.clear()
             with setup_decisions_container, ui.card().classes("w-full"):
                 ui.label("Setup Decisions").classes("text-lg font-semibold")
-                status_counts = setup_decision_summary.get("status_counts", {}) if isinstance(setup_decision_summary, dict) else {}
+                status_counts = setup_decision_summary.get("status_counts", {})
                 total_candidates = int(setup_decision_summary.get("total_candidates", len(setup_decisions)) or 0)
                 taken_total = int(status_counts.get("taken", 0))
                 rejected_total = int(status_counts.get("rejected", 0))
@@ -433,7 +463,7 @@ def render_results_page(state: AppState, backtest_service: BacktestService) -> N
                                 {"name": "setup_type", "label": "Setup", "field": "setup_type"},
                                 {"name": "trade_day", "label": "Trade Day", "field": "trade_day"},
                                 {"name": "entry_stage", "label": "Stage", "field": "entry_stage"},
-                                {"name": "linked_trade_id", "label": "Trade ID", "field": "linked_trade_id"},
+                                {"name": "linked_trade_id", "label": "Trade IDs", "field": "linked_trade_id"},
                                 {
                                     "name": "linked_trade_pnl_net",
                                     "label": "Linked PnL Net",
@@ -528,7 +558,8 @@ def render_results_page(state: AppState, backtest_service: BacktestService) -> N
                         hidden_total = hidden_taken + hidden_not_taken + hidden_scanner
                         if hidden_total > 0:
                             cap_label.text = (
-                                f"Row cap active ({row_cap} per table). Hidden rows: {hidden_total}. Toggle 'Show all rows' to load all."
+                                f"Showing up to {row_cap} rows per table. "
+                                f"Select 'Show all rows' to load {hidden_total} more."
                             )
                         else:
                             cap_label.text = ""

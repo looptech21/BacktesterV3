@@ -10,29 +10,33 @@ This module intentionally keeps strategy rules configurable and modular:
 
 from __future__ import annotations
 
+import builtins
 import json
 import sys
-import builtins
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from backtester.analysis.sessions import us_equity_sessions
+from backtester.config import RunConfig
+from backtester.engine.algorithm.execution import install_cost_models, order_status, snapshot_event, utc_iso
 from backtester.engine.algorithm.exit_engine import (
     PositionSnapshot,
     evaluate_daily_ma_exit,
     evaluate_intraday_stop,
     evaluate_partial_exit,
+    regular_close_utc,
 )
 from backtester.engine.algorithm.order_queue import OrderQueue
 from backtester.engine.algorithm.policies import calc_position_size, cap_qty_by_margin
-from backtester.config import RunConfig
-from backtester.models import DailyScanContext, OrderIntent, SetupIntent
 from backtester.engine.strategies.common_breakout import CommonBreakoutAdapter, CommonBreakoutParams
 from backtester.engine.strategies.episodic_pivot import EpisodicPivotAdapter, EpisodicPivotParams
+from backtester.models import DailyScanContext, OrderIntent, SetupIntent
 
 ORDER_TAG_PREFIX = "b3v1|"
 
@@ -46,6 +50,7 @@ except ModuleNotFoundError:  # pragma: no cover
     try:
         from AlgorithmImports import *  # type: ignore  # noqa: F403
     except ModuleNotFoundError:
+
         class QCAlgorithm:  # type: ignore
             pass
 
@@ -61,6 +66,22 @@ class IntradayState:
     running_day_low: float | None = None
     open_range_end_est: datetime | None = None
     orh_ready: bool = False
+    observed_minutes: int = 0
+
+    def observe(self, end: datetime, minutes: int, high: float, low: float) -> float | None:
+        """Observe closed bars only, keeping the range fixed after the opening window."""
+        deadline = self.open_range_end_est
+        if deadline is None or end - timedelta(minutes=minutes) < deadline - timedelta(minutes=self.orh_window_minutes):
+            return None
+        self.running_day_low = low if self.running_day_low is None else min(self.running_day_low, low)
+        if end <= deadline:
+            self.open_range_high = high if self.open_range_high is None else max(self.open_range_high, high)
+            self.observed_minutes += minutes
+            self.orh_ready = end == deadline and self.observed_minutes == self.orh_window_minutes
+            return None
+        if self.orh_ready and self.open_range_high is not None and high > self.open_range_high:
+            return self.open_range_high
+        return None
 
 
 @dataclass
@@ -81,6 +102,7 @@ class PositionState:
     trailing_ma_days: int
     last_entry_signal_ts_utc: str
     last_exit_signal_day: date | None = None
+    rule_version: str = ""
 
 
 def _ts(value: Any) -> datetime | None:
@@ -192,20 +214,23 @@ class QM_MVP(QCAlgorithm):
         self._rth_end_minute = self._parse_hhmm_to_minute(self.run_config.data.rth_end, default=960)
 
         self.symbol_map: dict[str, Any] = {}
+        self.slippage_by_order: dict[int, float] = {}
         for ticker in self.tickers:
             security = self.AddEquity(
                 ticker,
                 Resolution.Minute,
+                fillForward=False,
                 extendedMarketHours=self.run_config.data.lean_feed_scope == "full",
             )
+            install_cost_models(security, self.run_config.execution, self.slippage_by_order)
             self.symbol_map[ticker] = security.Symbol
 
         cb_raw = self.run_config.setups.common_breakout.model_dump()
-        cb_kwargs = {k: cb_raw[k] for k in CommonBreakoutParams.__dataclass_fields__.keys() if k in cb_raw}
+        cb_kwargs = {k: cb_raw[k] for k in CommonBreakoutParams.__dataclass_fields__ if k in cb_raw}
         self.common_adapter = CommonBreakoutAdapter(CommonBreakoutParams(**cb_kwargs))
 
         ep_raw = self.run_config.setups.episodic_pivot.model_dump()
-        ep_kwargs = {k: ep_raw[k] for k in EpisodicPivotParams.__dataclass_fields__.keys() if k in ep_raw}
+        ep_kwargs = {k: ep_raw[k] for k in EpisodicPivotParams.__dataclass_fields__ if k in ep_raw}
         self.ep_adapter = EpisodicPivotAdapter(EpisodicPivotParams(**ep_kwargs))
 
         self.daily_history: dict[str, pd.DataFrame] = {
@@ -220,12 +245,16 @@ class QM_MVP(QCAlgorithm):
         self.positions_by_lot: dict[str, PositionState] = {}
         self.pending_exit_qty_by_lot: dict[str, int] = {}
         self.submitted_lot_ids: set[str] = set()
+        self.reserved_entry_lots: set[str] = set()
         self.blocked_lot_ids_today: set[str] = set()
         self.opening_context_by_ticker: dict[str, dict[str, Any]] = {}
         self.setup_trace_events: list[dict[str, Any]] = []
 
         self.order_queue = OrderQueue()
         self.order_meta: dict[int, dict[str, Any]] = {}
+        self.order_intents: dict[int, dict[str, Any]] = {}
+        self.order_events: list[dict[str, Any]] = []
+        self._early_callbacks: list[dict[str, Any]] | None = None
         self.fill_events: list[dict[str, Any]] = []
         self.current_day: date | None = None
 
@@ -235,6 +264,9 @@ class QM_MVP(QCAlgorithm):
             "intents_created": 0,
             "order_intents_enqueued": 0,
             "orders_submitted": 0,
+            "orders_rejected": 0,
+            "orders_canceled": 0,
+            "entry_at_or_below_stop": 0,
             "entry_orders_enqueued": 0,
             "exit_orders_enqueued": 0,
             "entry_fills": 0,
@@ -287,15 +319,23 @@ class QM_MVP(QCAlgorithm):
         return _handler
 
     def _next_trading_day(self, day: date) -> date:
-        probe = day + timedelta(days=1)
-        try:
-            sample_symbol = next(iter(self.symbol_map.values()))
-            exchange_hours = self.Securities[sample_symbol].Exchange.Hours
-            while not exchange_hours.IsDateOpen(probe):
-                probe += timedelta(days=1)
-        except builtins.Exception:
-            pass
-        return probe
+        return us_equity_sessions(day + timedelta(days=1), day + timedelta(days=14))[0]
+
+    def _session_end(self, now_est: datetime) -> int:
+        day = now_est.date()
+        if getattr(self, "_close_day", None) != day:
+            # Query LEAN's exchange calendar. The fallback covers fixture dates without a broker.
+            early = (day.month, day.day) in {(7, 3), (12, 24)} or (
+                day.month == 11 and day.weekday() == 4 and 23 <= day.day <= 29
+            )
+            end = 780 if early else 960
+            if getattr(self, "symbol_map", None) and hasattr(self, "Securities"):
+                symbol = next(iter(self.symbol_map.values()))
+                hours = self.Securities[symbol].Exchange.Hours
+                close = hours.GetNextMarketClose(datetime.combine(day, datetime.min.time()), False)
+                end = close.hour * 60 + close.minute if close.date() == day else 0
+            self._close_day, self._close_minute = day, min(getattr(self, "_rth_end_minute", 960), end)
+        return self._close_minute
 
     @staticmethod
     def _parse_hhmm_to_minute(value: str, *, default: int) -> int:
@@ -309,20 +349,26 @@ class QM_MVP(QCAlgorithm):
             return default
 
     def _resolve_bar_step_minutes(self) -> int:
-        markers = {"1m": 1, "5m": 5, "15m": 15, "1h": 60}
+        markers = {"1m": 1, "5m": 5, "15m": 15, "1h": 60, "60m": 60}
         root = Path(str(self.run_config.data.parquet_root).lower())
 
         # Strict new layout only: .../bars/<timeframe>
-        if root.name in markers:
-            return markers[root.name]
+        name = root.name.removeprefix("bars_")
+        if name in markers:
+            return markers[name]
 
         return 1
 
     def _is_rth_time(self, now_est: datetime, *, include_end: bool = False) -> bool:
         minute_of_day = now_est.hour * 60 + now_est.minute
         if include_end:
-            return self._rth_start_minute <= minute_of_day <= self._rth_end_minute
-        return self._rth_start_minute <= minute_of_day < self._rth_end_minute
+            return self._rth_start_minute <= minute_of_day <= self._session_end(now_est)
+        return self._rth_start_minute <= minute_of_day < self._session_end(now_est)
+
+    def _is_regular_bar(self, end: datetime, *, include_end: bool = True) -> bool:
+        return self._is_rth_time(end, include_end=include_end) and (
+            end.hour * 60 + end.minute >= self._rth_start_minute + self._bar_step_minutes
+        )
 
     def _intent_delay(self) -> timedelta:
         return timedelta(minutes=max(1, int(self._bar_step_minutes)))
@@ -362,7 +408,9 @@ class QM_MVP(QCAlgorithm):
             self._precomputed_years = []
             dataset_root = None
         else:
-            self._precomputed_years = self._year_range(run_config.period.start_date.year, run_config.period.end_date.year)
+            self._precomputed_years = self._year_range(
+                run_config.period.start_date.year, run_config.period.end_date.year
+            )
             dataset_root = self._dataset_root_from_parquet_root()
         self._indicators_root = dataset_root / "indicators_daily" if dataset_root is not None else None
         self._premarket_root = dataset_root / "features_premarket" if dataset_root is not None else None
@@ -484,17 +532,19 @@ class QM_MVP(QCAlgorithm):
         self._ensure_precomputed_indicator_symbol_loaded(symbol)
         by_day = self.precomputed_daily_indicators.get(symbol)
         if not by_day:
-            self.runtime_debug["precomputed_indicator_misses"] = int(
-                self.runtime_debug.get("precomputed_indicator_misses", 0)
-            ) + 1
+            self.runtime_debug["precomputed_indicator_misses"] = (
+                int(self.runtime_debug.get("precomputed_indicator_misses", 0)) + 1
+            )
             return None
         payload = by_day.get(day)
         if payload is None:
-            self.runtime_debug["precomputed_indicator_misses"] = int(
-                self.runtime_debug.get("precomputed_indicator_misses", 0)
-            ) + 1
+            self.runtime_debug["precomputed_indicator_misses"] = (
+                int(self.runtime_debug.get("precomputed_indicator_misses", 0)) + 1
+            )
             return None
-        self.runtime_debug["precomputed_indicator_hits"] = int(self.runtime_debug.get("precomputed_indicator_hits", 0)) + 1
+        self.runtime_debug["precomputed_indicator_hits"] = (
+            int(self.runtime_debug.get("precomputed_indicator_hits", 0)) + 1
+        )
         return payload
 
     def _load_precomputed_premarket_features(self) -> None:
@@ -510,19 +560,19 @@ class QM_MVP(QCAlgorithm):
         self._ensure_precomputed_premarket_symbol_loaded(symbol)
         by_day = self.precomputed_premarket_features.get(symbol)
         if not by_day:
-            self.runtime_debug["precomputed_premarket_misses"] = int(
-                self.runtime_debug.get("precomputed_premarket_misses", 0)
-            ) + 1
+            self.runtime_debug["precomputed_premarket_misses"] = (
+                int(self.runtime_debug.get("precomputed_premarket_misses", 0)) + 1
+            )
             return None
         payload = by_day.get(day)
         if payload is None:
-            self.runtime_debug["precomputed_premarket_misses"] = int(
-                self.runtime_debug.get("precomputed_premarket_misses", 0)
-            ) + 1
+            self.runtime_debug["precomputed_premarket_misses"] = (
+                int(self.runtime_debug.get("precomputed_premarket_misses", 0)) + 1
+            )
             return None
-        self.runtime_debug["precomputed_premarket_hits"] = int(
-            self.runtime_debug.get("precomputed_premarket_hits", 0)
-        ) + 1
+        self.runtime_debug["precomputed_premarket_hits"] = (
+            int(self.runtime_debug.get("precomputed_premarket_hits", 0)) + 1
+        )
         return payload
 
     def _next_rth_open_utc(self, now_est: datetime) -> datetime:
@@ -531,7 +581,7 @@ class QM_MVP(QCAlgorithm):
         start_minute = self._rth_start_minute % 60
         minute_of_day = now_est.hour * 60 + now_est.minute
 
-        if minute_of_day < self._rth_start_minute:
+        if minute_of_day < self._rth_start_minute + getattr(self, "_bar_step_minutes", 1):
             target_day = now_est.date()
         else:
             target_day = self._next_trading_day(now_est.date())
@@ -544,13 +594,13 @@ class QM_MVP(QCAlgorithm):
         except builtins.Exception:
             pass
 
-        open_est = datetime.combine(target_day, datetime.min.time(), tzinfo=now_est.tzinfo).replace(
+        open_est = datetime.combine(target_day, datetime.min.time(), tzinfo=ZoneInfo("America/New_York")).replace(
             hour=start_hour,
             minute=start_minute,
             second=0,
             microsecond=0,
         )
-        return open_est.astimezone(timezone.utc)
+        return open_est.astimezone(UTC)
 
     @staticmethod
     def _normalize_stop_mode(mode: str) -> str:
@@ -611,8 +661,8 @@ class QM_MVP(QCAlgorithm):
     def _trace_setup_event(self, event_type: str, **payload: Any) -> None:
         event = {
             "event_type": event_type,
-            "event_ts_utc": str(getattr(self, "UtcTime", datetime.now(timezone.utc))),
-            "event_ts_est": str(getattr(self, "Time", datetime.now(timezone.utc))),
+            "event_ts_utc": str(getattr(self, "UtcTime", datetime.now(UTC))),
+            "event_ts_est": str(getattr(self, "Time", datetime.now(UTC))),
         }
         event.update(payload)
         self.setup_trace_events.append(event)
@@ -658,6 +708,10 @@ class QM_MVP(QCAlgorithm):
         hist: pd.DataFrame,
         close_value: float,
     ) -> tuple[bool, str | None, dict[str, Any]]:
+        if day >= signal_day:
+            raise ValueError("Eligibility requires a completed prior session")
+        if not hist.empty:
+            hist = hist.loc[pd.to_datetime(hist["trading_day"]).dt.date <= day]
         filters = self._universe_filter_settings()
         if not filters:
             return True, None, {}
@@ -742,7 +796,7 @@ class QM_MVP(QCAlgorithm):
         closes = pd.to_numeric(hist["close"], errors="coerce")
         trs: list[float] = []
         prev_close: float | None = None
-        for high, low, close in zip(highs, lows, closes):
+        for high, low, close in zip(highs, lows, closes, strict=True):
             if not pd.notna(high) or not pd.notna(low) or not pd.notna(close):
                 prev_close = float(close) if pd.notna(close) else prev_close
                 continue
@@ -785,10 +839,11 @@ class QM_MVP(QCAlgorithm):
             self.opening_context_by_ticker[ticker] = ctx
 
         session_open = ctx["session_open"]
-        if now_est >= session_open and ctx.get("open_price") is None:
+        step = getattr(self, "_bar_step_minutes", 1)
+        if now_est == session_open + timedelta(minutes=step) and ctx.get("open_price") is None:
             ctx["open_price"] = float(getattr(bar, "Open", getattr(bar, "open", 0.0)) or 0.0)
 
-        minute_index = int((now_est - session_open).total_seconds() // 60)
+        minute_index = int((now_est - session_open).total_seconds() // 60) - step
         if 0 <= minute_index <= 240:
             minute_volume = ctx.setdefault("minute_volume", {})
             if minute_index not in minute_volume:
@@ -839,6 +894,9 @@ class QM_MVP(QCAlgorithm):
         if now_est < session_open + timedelta(minutes=opening_minutes):
             return {"status": "pending"}
 
+        step = getattr(self, "_bar_step_minutes", 1)
+        if any(i not in ctx["minute_volume"] for i in range(0, opening_minutes, step)):
+            return {"status": "fail", "code": "EP_OPENING_GAP", "message": "Missing opening volume bars"}
         adv20 = self._adv20_volume(ticker, now_est.date())
         if adv20 is None or adv20 <= 0:
             return {"status": "fail", "code": "EP_ADV20_MISSING", "message": "ADV20 missing/invalid"}
@@ -893,17 +951,19 @@ class QM_MVP(QCAlgorithm):
             return {"status": "pass"}
 
         mode = self._ep_gate_source_mode()
+        if hasattr(self, "run_config") and self.run_config.setups.episodic_pivot.ah_pm_mode != "full":
+            mode = "proxy_only"
 
         if mode == "proxy_only":
             proxy = self._evaluate_ep_activation_proxy(ticker=ticker, intent=intent, now_est=now_est, bar=bar)
             if proxy.get("status") == "pass":
-                self.runtime_debug["ep_gate_proxy_fallback_pass"] = int(
-                    self.runtime_debug.get("ep_gate_proxy_fallback_pass", 0)
-                ) + 1
+                self.runtime_debug["ep_gate_proxy_fallback_pass"] = (
+                    int(self.runtime_debug.get("ep_gate_proxy_fallback_pass", 0)) + 1
+                )
             elif proxy.get("status") == "fail":
-                self.runtime_debug["ep_gate_proxy_fallback_fail"] = int(
-                    self.runtime_debug.get("ep_gate_proxy_fallback_fail", 0)
-                ) + 1
+                self.runtime_debug["ep_gate_proxy_fallback_fail"] = (
+                    int(self.runtime_debug.get("ep_gate_proxy_fallback_fail", 0)) + 1
+                )
             return proxy
 
         day = now_est.date()
@@ -922,9 +982,9 @@ class QM_MVP(QCAlgorithm):
             if has_gap and has_rel:
                 gap_pct = float(gap_ratio) * 100.0
                 if gap_pct < min_gap_pct:
-                    self.runtime_debug["ep_gate_precomputed_fail"] = int(
-                        self.runtime_debug.get("ep_gate_precomputed_fail", 0)
-                    ) + 1
+                    self.runtime_debug["ep_gate_precomputed_fail"] = (
+                        int(self.runtime_debug.get("ep_gate_precomputed_fail", 0)) + 1
+                    )
                     return {
                         "status": "fail",
                         "code": "EP_PRE_GAP_UNDER_MIN",
@@ -939,9 +999,9 @@ class QM_MVP(QCAlgorithm):
                         },
                     }
                 if float(rel_ratio) < min_ratio:
-                    self.runtime_debug["ep_gate_precomputed_fail"] = int(
-                        self.runtime_debug.get("ep_gate_precomputed_fail", 0)
-                    ) + 1
+                    self.runtime_debug["ep_gate_precomputed_fail"] = (
+                        int(self.runtime_debug.get("ep_gate_precomputed_fail", 0)) + 1
+                    )
                     return {
                         "status": "fail",
                         "code": "EP_PRE_VOLUME_RATIO_UNDER_MIN",
@@ -955,7 +1015,9 @@ class QM_MVP(QCAlgorithm):
                             "min_opening_volume_ratio": min_ratio,
                         },
                     }
-                self.runtime_debug["ep_gate_precomputed_pass"] = int(self.runtime_debug.get("ep_gate_precomputed_pass", 0)) + 1
+                self.runtime_debug["ep_gate_precomputed_pass"] = (
+                    int(self.runtime_debug.get("ep_gate_precomputed_pass", 0)) + 1
+                )
                 return {
                     "status": "pass",
                     "evidence": {
@@ -970,7 +1032,9 @@ class QM_MVP(QCAlgorithm):
                 }
 
             if mode == "require_precomputed":
-                self.runtime_debug["ep_gate_precomputed_fail"] = int(self.runtime_debug.get("ep_gate_precomputed_fail", 0)) + 1
+                self.runtime_debug["ep_gate_precomputed_fail"] = (
+                    int(self.runtime_debug.get("ep_gate_precomputed_fail", 0)) + 1
+                )
                 return {
                     "status": "fail",
                     "code": "EP_PRECOMPUTED_INCOMPLETE",
@@ -984,7 +1048,9 @@ class QM_MVP(QCAlgorithm):
                 }
 
         elif mode == "require_precomputed":
-            self.runtime_debug["ep_gate_precomputed_fail"] = int(self.runtime_debug.get("ep_gate_precomputed_fail", 0)) + 1
+            self.runtime_debug["ep_gate_precomputed_fail"] = (
+                int(self.runtime_debug.get("ep_gate_precomputed_fail", 0)) + 1
+            )
             return {
                 "status": "fail",
                 "code": "EP_PRECOMPUTED_MISSING",
@@ -999,13 +1065,13 @@ class QM_MVP(QCAlgorithm):
 
         fallback = self._evaluate_ep_activation_proxy(ticker=ticker, intent=intent, now_est=now_est, bar=bar)
         if fallback.get("status") == "pass":
-            self.runtime_debug["ep_gate_proxy_fallback_pass"] = int(
-                self.runtime_debug.get("ep_gate_proxy_fallback_pass", 0)
-            ) + 1
+            self.runtime_debug["ep_gate_proxy_fallback_pass"] = (
+                int(self.runtime_debug.get("ep_gate_proxy_fallback_pass", 0)) + 1
+            )
         elif fallback.get("status") == "fail":
-            self.runtime_debug["ep_gate_proxy_fallback_fail"] = int(
-                self.runtime_debug.get("ep_gate_proxy_fallback_fail", 0)
-            ) + 1
+            self.runtime_debug["ep_gate_proxy_fallback_fail"] = (
+                int(self.runtime_debug.get("ep_gate_proxy_fallback_fail", 0)) + 1
+            )
         return fallback
 
     def _resolve_stop_price_strict(
@@ -1130,6 +1196,10 @@ class QM_MVP(QCAlgorithm):
         if not position or position.qty_open <= 0:
             return False
         reserved = self.pending_exit_qty_by_lot.get(lot_id, 0)
+        if str(intent.metadata.get("exit_reason", "")).startswith("partial_exit_day") and (
+            position.partial_done or reserved
+        ):
+            return False
         available = max(0, position.qty_open - reserved)
         if available <= 0:
             return False
@@ -1148,7 +1218,7 @@ class QM_MVP(QCAlgorithm):
             trigger_price=intent.trigger_price,
             limit_price=intent.limit_price,
             stop_price=intent.stop_price,
-            metadata=intent.metadata,
+            metadata={"rule_version": position.rule_version, **intent.metadata},
         )
         self.order_queue.enqueue(adjusted)
         self.pending_exit_qty_by_lot[lot_id] = reserved + qty
@@ -1158,7 +1228,9 @@ class QM_MVP(QCAlgorithm):
 
     def _on_daily_bar(self, ticker: str, bar: Any) -> None:
         self.runtime_debug["daily_bars"] += 1
-        day = bar.EndTime.date()
+        if getattr(bar, "IsFillForward", False):
+            return
+        day = getattr(bar, "Time", bar.EndTime).date()
         row = {
             "ticker": ticker,
             "trading_day": day,
@@ -1172,13 +1244,13 @@ class QM_MVP(QCAlgorithm):
         hist.loc[len(hist)] = row
         self.daily_history[ticker] = hist
 
+        self._evaluate_position_close(ticker, day, hist)
         signal_day = self._next_trading_day(day)
-        indicator_row = self._precomputed_indicator_row(ticker, day)
-        ctx = DailyScanContext(
-            signal_day=signal_day,
-            generated_at_utc=datetime.now(timezone.utc),
-            precomputed_daily_indicators=indicator_row,
-        )
+        if signal_day > self.run_config.period.end_date:
+            return
+        # The prepared daily features include after-hours data through 20:00 ET.
+        # The exchange consolidator delivers its bar at the regular close.
+        ctx = DailyScanContext(signal_day=signal_day, generated_at_utc=self._scan_time(day))
 
         close_value = float(row.get("close", 0.0))
         universe_eval = self._evaluate_universe_filters(
@@ -1260,7 +1332,14 @@ class QM_MVP(QCAlgorithm):
         self.runtime_debug["intents_created"] += created_intents
         self._sorted_intents_by_day[signal_day] = sorted(intents, key=self._intent_sort_key)
 
-        # Evaluate daily exits for open positions
+    def _scan_time(self, day: date) -> datetime:
+        now = getattr(self, "UtcTime", None)
+        if now is None:
+            return regular_close_utc(day)
+        return now.astimezone(UTC) if now.tzinfo else now.replace(tzinfo=UTC)
+
+    def _evaluate_position_close(self, ticker: str, day: date, hist: pd.DataFrame) -> None:
+        # Universe eligibility only applies to new positions.
         symbol_lots = self._lots_for_symbol(ticker)
         if not symbol_lots:
             return
@@ -1274,6 +1353,7 @@ class QM_MVP(QCAlgorithm):
                 snapshot,
                 hist,
                 scan_day=day,
+                available_at=self._scan_time(day),
                 ma_exit_execution=self._ma_exit_execution_for_setup(position.setup_type),
                 trailing_switch_mode=self._trailing_switch_mode_for_setup(position.setup_type),
             )
@@ -1303,8 +1383,10 @@ class QM_MVP(QCAlgorithm):
                     self.runtime_debug["ma_exit_signals"] += 1
                     position.last_exit_signal_day = day
 
-            if max_holding_days is not None and (day - position.entry_day).days >= int(max_holding_days):
-                signal_ts = datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc).replace(hour=23, minute=59)
+            if max_holding_days is not None and len(
+                us_equity_sessions(position.entry_day + timedelta(days=1), day)
+            ) >= int(max_holding_days):
+                signal_ts = self._scan_time(day)
                 intent = OrderIntent(
                     experiment_id=self.runtime_experiment_id,
                     symbol=ticker,
@@ -1329,50 +1411,103 @@ class QM_MVP(QCAlgorithm):
                 if self._queue_exit_intent(intent):
                     position.last_exit_signal_day = day
 
+    def _last_session(self) -> date:
+        end = self.run_config.period.end_date
+        return us_equity_sessions(end - timedelta(days=14), end)[-1]
+
     def _is_close_window(self, now_est: datetime) -> bool:
-        return (now_est.hour == 15 and now_est.minute >= 58) or now_est.hour > 15
+        remaining = self._session_end(now_est) - now_est.hour * 60 - now_est.minute
+        # Keep a complete bar before the close for execution. A 60m feed
+        # aligned to 09:30 has its last regular bar end at 15:30 (12:30 on half days).
+        return self._bar_step_minutes < remaining <= 2 * self._bar_step_minutes
 
     def _submit_order_intent(self, intent: OrderIntent, now_utc: datetime) -> None:
         symbol = self.symbol_map[intent.symbol]
-        signed_qty = int(intent.qty)
-        if intent.side.upper() == "SELL":
-            signed_qty = -abs(signed_qty)
-        else:
-            signed_qty = abs(signed_qty)
-
-        if signed_qty == 0:
+        signed_qty = -abs(intent.qty) if intent.side.upper() == "SELL" else abs(intent.qty)
+        if not signed_qty:
             return
 
-        tag = self._build_order_tag(intent)
-        ticket = self.MarketOrder(symbol, signed_qty, True, tag)
-        self.runtime_debug["orders_submitted"] += 1
-        self.order_meta[int(ticket.OrderId)] = {
+        # Persist the intent (including all risk fields) before handing control to
+        # LEAN. It can call OnOrderEvent before returning the order ID. Journal
+        # such callbacks immediately and book them in order once the ID is known.
+        intent_id = self.runtime_debug["orders_submitted"] + 1
+        tag = self._build_order_tag(intent, intent_id, now_utc)
+        meta = {
+            **intent.metadata,
+            "intent_id": intent_id,
             "symbol": intent.symbol,
             "role": str(intent.metadata.get("role", "entry")),
             "side": intent.side.upper(),
+            "order_type": intent.order_type,
             "signal_ts_utc": intent.signal_ts_utc,
+            "created_ts_utc": intent.created_ts_utc,
+            "earliest_exec_ts_utc": intent.earliest_exec_ts_utc,
             "submit_ts_utc": now_utc,
-            "setup_type": intent.metadata.get("setup_type", "unknown"),
-            "setup_lot_id": str(intent.metadata.get("setup_lot_id", "")),
-            "entry_stage": int(intent.metadata.get("entry_stage", 0) or 0),
-            "stop_mode": str(intent.metadata.get("stop_mode", "")),
-            "trade_day": intent.metadata.get("trade_day", ""),
-            "scan_day": intent.metadata.get("scan_day", ""),
-            "leakage_guard": intent.metadata.get("leakage_guard", "strict_t_plus_1"),
-            "exit_reason": intent.metadata.get("exit_reason", ""),
+            "trigger_price": intent.trigger_price,
             "stop_price": intent.stop_price,
-            "trailing_ma_days": intent.metadata.get("trailing_ma_days"),
-            "rule_version": intent.metadata.get("rule_version", ""),
+            "qty": abs(signed_qty),
+            "remaining_qty": abs(signed_qty),
+            "order_tag": tag,
         }
+        if not hasattr(self, "order_intents"):
+            self.order_intents = {}
+        self.order_intents[intent_id] = meta
+        self._early_callbacks = []
+        try:
+            ticket = self.MarketOrder(symbol, signed_qty, True, tag)
+            meta["order_id"] = int(ticket.OrderId)
+            self.order_meta[int(ticket.OrderId)] = meta
+            self.runtime_debug["orders_submitted"] = intent_id
+        except builtins.Exception:
+            self._finish_order(meta, "invalid")
+            raise
+        finally:
+            early = self._early_callbacks
+            self._early_callbacks = None
+            for raw in early:
+                self._book_order_event(raw)
+
+        # Some immediate brokerage rejections only return an invalid ticket.
+        status = order_status(getattr(ticket, "Status", ""))
+        if status in {"invalid", "canceled", "rejected"}:
+            self._finish_order(meta, status)
+
+    def _release_exit_qty(self, lot_id: str, qty: int) -> None:
+        remaining = self.pending_exit_qty_by_lot.get(lot_id, 0) - qty
+        if remaining > 0:
+            self.pending_exit_qty_by_lot[lot_id] = remaining
+        else:
+            self.pending_exit_qty_by_lot.pop(lot_id, None)
+
+    def _finish_order(self, meta: dict[str, Any], status: str) -> None:
+        if meta.get("terminal_status"):
+            return
+        meta["terminal_status"] = status
+        lot_id = str(meta.get("setup_lot_id", ""))
+        if meta.get("role") == "entry":
+            getattr(self, "reserved_entry_lots", set()).discard(lot_id)
+        unfilled = int(meta.get("remaining_qty", 0))
+        if unfilled and meta.get("role") == "exit":
+            self._release_exit_qty(lot_id, unfilled)
+        elif unfilled and lot_id not in self.positions_by_lot:
+            self.submitted_lot_ids.discard(lot_id)
+        if status != "filled":
+            key = "orders_canceled" if status == "canceled" else "orders_rejected"
+            self.runtime_debug[key] = self.runtime_debug.get(key, 0) + 1
 
     @staticmethod
-    def _build_order_tag(intent: OrderIntent) -> str:
+    def _build_order_tag(intent: OrderIntent, intent_id: int | None = None, submit_ts: datetime | None = None) -> str:
         payload = {
+            "intent_id": str(intent_id or ""),
             "role": str(intent.metadata.get("role", "entry")),
             "side": str(intent.side).upper(),
             "symbol": str(intent.symbol),
             "setup_type": str(intent.metadata.get("setup_type", "unknown")),
-            "signal_ts_utc": str(intent.signal_ts_utc.isoformat()),
+            "signal_ts_utc": utc_iso(intent.signal_ts_utc),
+            "submit_ts_utc": utc_iso(submit_ts),
+            "stop_price": str(intent.stop_price or ""),
+            "trailing_ma_days": str(intent.metadata.get("trailing_ma_days", "")),
+            "rule_version": str(intent.metadata.get("rule_version", "")),
             "trade_day": str(intent.metadata.get("trade_day", "")),
             "scan_day": str(intent.metadata.get("scan_day", "")),
             "exit_reason": str(intent.metadata.get("exit_reason", "")),
@@ -1398,43 +1533,19 @@ class QM_MVP(QCAlgorithm):
                 parsed[key] = value
         return parsed
 
-    def _extract_order_meta(self, order_event: Any) -> dict[str, Any] | None:
-        oid = int(order_event.OrderId)
-        meta = self.order_meta.get(oid)
-        if meta:
-            return meta
-
+    def _untracked_order(self, order_id: int) -> dict[str, Any]:
         try:
-            order = self.Transactions.GetOrderById(oid)
+            order = self.Transactions.GetOrderById(order_id)
         except builtins.Exception:
-            return None
-        if order is None:
-            return None
-
+            order = None
         tag = str(getattr(order, "Tag", "") or "")
-        if not tag.startswith(ORDER_TAG_PREFIX):
-            return None
-
-        parsed = self._parse_order_tag(tag)
-        signal_value = parsed.get("signal_ts_utc", "")
-        signal_ts = _ts(signal_value) or datetime.now(timezone.utc)
-        submit_ts = signal_ts
+        # A brokerage liquidation has no strategy lot. Keep the full event,
+        # account for it FIFO and flag the missing intent for review.
         return {
-            "symbol": parsed.get("symbol", str(getattr(order_event, "Symbol", "") or "")),
-            "role": parsed.get("role", "entry"),
-            "side": parsed.get("side", "BUY"),
-            "signal_ts_utc": signal_ts,
-            "submit_ts_utc": submit_ts,
-            "setup_type": parsed.get("setup_type", "unknown"),
-            "setup_lot_id": parsed.get("setup_lot_id", ""),
-            "entry_stage": int(parsed.get("entry_stage", "0") or "0"),
-            "stop_mode": parsed.get("stop_mode", ""),
-            "trade_day": parsed.get("trade_day", ""),
-            "scan_day": parsed.get("scan_day", ""),
-            "leakage_guard": parsed.get("leakage_guard", "strict_t_plus_1"),
-            "exit_reason": parsed.get("exit_reason", ""),
-            "stop_price": None,
-            "trailing_ma_days": None,
+            "order_tag": tag,
+            "exit_reason": tag or "untracked_order",
+            "submit_ts_utc": getattr(order, "Time", None),
+            "order_type": str(getattr(order, "Type", "unknown")),
         }
 
     def _apply_entry_fill(self, ticker: str, qty: int, price: float, meta: dict[str, Any]) -> None:
@@ -1443,7 +1554,10 @@ class QM_MVP(QCAlgorithm):
 
         lot_id = str(meta.get("setup_lot_id", ""))
         if not lot_id:
-            lot_id = f"{ticker}|{meta.get('trade_day', '')}|{meta.get('setup_type', 'unknown')}|s{int(meta.get('entry_stage', 0) or 0)}"
+            lot_id = (
+                f"{ticker}|{meta.get('trade_day', '')}|{meta.get('setup_type', 'unknown')}"
+                f"|s{int(meta.get('entry_stage', 0) or 0)}"
+            )
         position = self.positions_by_lot.get(lot_id)
         if position and position.qty_open > 0:
             total_cost = position.entry_avg_price * position.qty_open + price * qty
@@ -1454,10 +1568,8 @@ class QM_MVP(QCAlgorithm):
             position.last_entry_signal_ts_utc = str(meta.get("signal_ts_utc", ""))
             return
 
-        trade_day = _parse_date(meta.get("trade_day")) or self.Time.date()
+        trade_day = meta.get("fill_day") or _parse_date(meta.get("trade_day")) or self.Time.date()
         stop_price = _safe_float(meta.get("stop_price", 0.0), 0.0)
-        if stop_price <= 0:
-            stop_price = price * 0.95
         entry_stage = int(meta.get("entry_stage", 0) or 0)
         stop_mode = str(meta.get("stop_mode", "running_lod_at_entry") or "running_lod_at_entry")
         self.positions_by_lot[lot_id] = PositionState(
@@ -1477,40 +1589,62 @@ class QM_MVP(QCAlgorithm):
             trailing_ma_days=int(meta.get("trailing_ma_days", 10) or 10),
             last_entry_signal_ts_utc=str(meta.get("signal_ts_utc", "")),
             last_exit_signal_day=None,
+            rule_version=str(meta.get("rule_version", "")),
         )
 
     def _apply_exit_fill(self, ticker: str, qty: int, meta: dict[str, Any]) -> int:
-        if qty <= 0:
-            return 0
+        target = str(meta.get("setup_lot_id", ""))
+        remaining = qty
+        for lot_id, position in self._lots_for_symbol(ticker):
+            if target and target != lot_id:
+                continue
+            consumed = min(remaining, position.qty_open)
+            remaining -= consumed
+            position.qty_open -= consumed
+            if str(meta.get("exit_reason", "")).startswith("partial_exit_day"):
+                position.partial_done = True
+                cb_cfg = self.run_config.setups.common_breakout
+                if getattr(cb_cfg, "move_stop_to_be_after_partial", True):
+                    position.dynamic_stop = max(position.dynamic_stop, position.entry_avg_price)
 
-        lot_id = str(meta.get("setup_lot_id", ""))
-        position: PositionState | None = None
-        if lot_id:
-            position = self.positions_by_lot.get(lot_id)
-        if position is None:
-            lots = self._lots_for_symbol(ticker)
-            if lots:
-                lot_id, position = lots[0]
-        if not lot_id or not position or position.qty_open <= 0:
+            if position.qty_open == 0:
+                self.positions_by_lot.pop(lot_id)
+                if not self._lots_for_symbol(ticker):
+                    self.pending_symbols.discard(ticker)
+            if not remaining:
+                break
+
+        if remaining:
             self.runtime_debug["position_underflow_blocked"] += 1
-            return 0
+        return qty - remaining
 
-        consumed = min(qty, position.qty_open)
-        position.qty_open -= consumed
-        if str(meta.get("exit_reason", "")).startswith("partial_exit_day"):
-            position.partial_done = True
-            # Move stop to break-even after partial exit
-            cb_cfg = self.run_config.setups.common_breakout
-            if getattr(cb_cfg, "move_stop_to_be_after_partial", True):
-                be_stop = max(position.dynamic_stop, position.entry_avg_price)
-                position.dynamic_stop = be_stop
-
-        if position.qty_open <= 0:
-            self.positions_by_lot.pop(lot_id, None)
-            self.pending_exit_qty_by_lot.pop(lot_id, None)
-            if not self._lots_for_symbol(ticker):
-                self.pending_symbols.discard(ticker)
-        return consumed
+    def _queue_breached_stop(self, meta: dict[str, Any], qty: int, when: datetime) -> None:
+        # An entry that gaps through its planned stop cannot be undone. Keep
+        # the actual fill and sell the exposed shares at the next allowed bar.
+        reason = "entry_at_or_below_stop"
+        self.runtime_debug[reason] = self.runtime_debug.get(reason, 0) + 1
+        self._queue_exit_intent(
+            OrderIntent(
+                experiment_id=self.runtime_experiment_id,
+                symbol=meta["symbol"],
+                side="SELL",
+                order_type="MARKET",
+                signal_ts_utc=when,
+                created_ts_utc=when,
+                earliest_exec_ts_utc=when + self._intent_delay(),
+                qty=qty,
+                metadata={
+                    "role": "exit",
+                    "exit_reason": reason,
+                    "setup_lot_id": meta["setup_lot_id"],
+                    "setup_type": meta.get("setup_type", "unknown"),
+                    "entry_stage": meta.get("entry_stage", 0),
+                    "stop_mode": meta.get("stop_mode", ""),
+                    "scan_day": meta.get("scan_day", ""),
+                    "trade_day": meta.get("trade_day", ""),
+                },
+            )
+        )
 
     def _queue_forced_flatten(self, ticker: str, now_utc: datetime, reason: str) -> None:
         symbol_lots = self._lots_for_symbol(ticker)
@@ -1540,14 +1674,12 @@ class QM_MVP(QCAlgorithm):
                 self.runtime_debug["forced_flatten_signals"] += 1
 
     def _process_exit_rules(self, data: Any, now_est: datetime, now_utc: datetime) -> None:
-        if self._exit_session_scope == "rth_only" and not self._is_rth_time(now_est, include_end=True):
+        if self._exit_session_scope == "rth_only" and not self._is_regular_bar(now_est):
             return
 
         close_window = self._is_close_window(now_est)
         end_flatten = (
-            self.run_config.execution.force_flatten_on_end
-            and now_est.date() == self.run_config.period.end_date
-            and close_window
+            self.run_config.execution.force_flatten_on_end and now_est.date() == self._last_session() and close_window
         )
         flatten_reason = "force_flatten_end" if end_flatten else "no_overnight"
         flattened_symbols: set[str] = set()
@@ -1558,6 +1690,8 @@ class QM_MVP(QCAlgorithm):
             if symbol is None or symbol not in data.Bars:
                 continue
             bar = data.Bars[symbol]
+            if getattr(bar, "IsFillForward", False):
+                continue
             snapshot = self._position_snapshot(position)
 
             stop_intent = evaluate_intraday_stop(snapshot, bar, now_utc, bar_step_minutes=self._bar_step_minutes)
@@ -1588,6 +1722,8 @@ class QM_MVP(QCAlgorithm):
                 snapshot,
                 now_est,
                 self.run_config.setups.common_breakout,
+                now_utc=now_utc,
+                close_window=close_window,
                 bar_step_minutes=self._bar_step_minutes,
             )
             if partial_intent:
@@ -1636,8 +1772,10 @@ class QM_MVP(QCAlgorithm):
         orh_window_override: int | None = None,
         state_suffix: str = "",
     ) -> IntradayState:
-        orh_window = int(orh_window_override) if orh_window_override is not None else (
-            self._orh_window_for_setup(setup_type) if setup_type else 5
+        orh_window = (
+            int(orh_window_override)
+            if orh_window_override is not None
+            else (self._orh_window_for_setup(setup_type) if setup_type else 5)
         )
         suffix = f"|{state_suffix}" if state_suffix else ""
         cache_key = f"{ticker}|{setup_type}|w{orh_window}{suffix}" if setup_type else f"{ticker}|w{orh_window}{suffix}"
@@ -1654,8 +1792,24 @@ class QM_MVP(QCAlgorithm):
         self.intraday_state[cache_key] = state
         return state
 
+    def _entry_allowed(self, ticker: str, setup_type: str) -> bool:
+        # A held lot survives midnight. An unfilled order already reserves a slot.
+        if len(self.positions_by_lot.keys() | self.reserved_entry_lots) >= self.run_config.execution.max_positions:
+            return False
+        if getattr(self.run_config.setups, setup_type).allow_scale_in:
+            return True
+        return not any(
+            key.startswith(f"{ticker}|")
+            for key in self.submitted_lot_ids | self.reserved_entry_lots | self.positions_by_lot.keys()
+        )
+
     def _process_entry_rules(self, data: Any, now_est: datetime, now_utc: datetime) -> None:
-        if self._order_session_scope == "rth_only" and not self._is_rth_time(now_est, include_end=False):
+        if self._order_session_scope == "rth_only" and not self._is_regular_bar(now_est, include_end=False):
+            return
+        if (
+            not self.run_config.execution.allow_overnight
+            or (self.run_config.execution.force_flatten_on_end and now_est.date() == self._last_session())
+        ) and now_est.hour * 60 + now_est.minute >= self._session_end(now_est) - 3 * self._bar_step_minutes:
             return
 
         today = now_est.date()
@@ -1675,13 +1829,19 @@ class QM_MVP(QCAlgorithm):
             lot_id = str(intent.metadata.get("setup_lot_id", ""))
             if not lot_id:
                 continue
-            if lot_id in self.submitted_lot_ids or lot_id in self.blocked_lot_ids_today or lot_id in self.positions_by_lot:
+            if (
+                lot_id in self.submitted_lot_ids
+                or lot_id in self.blocked_lot_ids_today
+                or lot_id in self.positions_by_lot
+            ):
                 continue
 
             symbol = self.symbol_map.get(ticker)
             if symbol is None or symbol not in data.Bars:
                 continue
             bar = data.Bars[symbol]
+            if getattr(bar, "IsFillForward", False):
+                continue
             if intent.setup_type == "episodic_pivot" and ticker not in opening_context_updated:
                 self._update_opening_context(ticker, bar, now_est)
                 opening_context_updated.add(ticker)
@@ -1691,16 +1851,6 @@ class QM_MVP(QCAlgorithm):
                 continue
 
             stage_min = int(intent.metadata.get("entry_stage", 1) or 1)
-            stage_index = int(intent.metadata.get("entry_stage_index", 1) or 1)
-            trade_day_for_prefix = str(intent.metadata.get("trade_day", str(today)))
-            if stage_index > 1:
-                family_prefix = f"{ticker}|{trade_day_for_prefix}|{intent.setup_type}|"
-                has_open_family_lot = any(
-                    lot_key.startswith(family_prefix) and pos.qty_open > 0
-                    for lot_key, pos in self.positions_by_lot.items()
-                )
-                if not has_open_family_lot:
-                    continue
             state = self._get_intraday_state(
                 ticker,
                 today,
@@ -1709,21 +1859,10 @@ class QM_MVP(QCAlgorithm):
                 orh_window_override=stage_min,
                 state_suffix=f"{intent.setup_type}|s{stage_min}",
             )
-            if state.open_range_high is None:
-                state.open_range_high = bar_high
-            else:
-                state.open_range_high = max(state.open_range_high, bar_high)
-            if state.running_day_low is None:
-                state.running_day_low = bar_low
-            else:
-                state.running_day_low = min(state.running_day_low, bar_low)
-            if state.open_range_end_est is not None and now_est >= state.open_range_end_est:
-                state.orh_ready = True
-            if not state.orh_ready:
+            trigger = state.observe(now_est, self._bar_step_minutes, bar_high, bar_low)
+            if trigger is None:
                 continue
-
-            trigger = float(state.open_range_high or bar_high)
-            if bar_high < trigger:
+            if not self._entry_allowed(ticker, intent.setup_type):
                 continue
 
             ep_gate = self._evaluate_ep_activation(ticker=ticker, intent=intent, now_est=now_est, bar=bar)
@@ -1769,13 +1908,15 @@ class QM_MVP(QCAlgorithm):
                 )
                 continue
 
+            # A breakout may be far above the ORH by the time the volume gate opens.
+            sizing_price = max(trigger, float(bar.Close))
             stop_cap_mode = self._stop_cap_mode_for_setup(intent.setup_type)
             cap_decision = self._evaluate_stop_cap(
                 ticker=ticker,
                 today=today,
                 setup_type=intent.setup_type,
                 stop_cap_mode=stop_cap_mode,
-                entry_price=trigger,
+                entry_price=sizing_price,
                 stop_price=stop_price,
             )
             if cap_decision.get("decision") == "block":
@@ -1809,10 +1950,10 @@ class QM_MVP(QCAlgorithm):
 
             qty = calc_position_size(
                 equity=float(self.Portfolio.TotalPortfolioValue),
-                entry_price=trigger,
+                entry_price=sizing_price,
                 stop_price=stop_price,
                 risk_per_trade=self.run_config.execution.risk_per_trade,
-                current_positions=sum(1 for p in self.positions_by_lot.values() if p.qty_open > 0),
+                current_positions=len(self.positions_by_lot.keys() | self.reserved_entry_lots),
                 max_positions=self.run_config.execution.max_positions,
             )
             if qty <= 0:
@@ -1844,7 +1985,7 @@ class QM_MVP(QCAlgorithm):
             self.runtime_debug["entry_qty_requested_total"] += int(qty)
             capped_qty = cap_qty_by_margin(
                 requested_qty=qty,
-                entry_price=trigger,
+                entry_price=sizing_price,
                 leverage=leverage,
                 margin_remaining=margin_remaining,
                 reserved_margin=reserved_margin,
@@ -1876,7 +2017,7 @@ class QM_MVP(QCAlgorithm):
                 )
                 continue
             self.runtime_debug["entry_qty_submitted_total"] += int(final_qty)
-            reserved_margin += (trigger * float(final_qty)) / max(1.0, leverage)
+            reserved_margin += (sizing_price * float(final_qty)) / max(1.0, leverage)
 
             signal_ts = now_utc
             order_intent = OrderIntent(
@@ -1903,6 +2044,7 @@ class QM_MVP(QCAlgorithm):
                     "stop_price": stop_price,
                     "trailing_ma_days": self._trailing_ma_days_for_setup(intent.setup_type),
                     "rule_version": str(intent.metadata.get("rule_version", "")),
+                    "sizing_price": sizing_price,
                     "qty_requested": int(qty),
                     "qty_final": int(final_qty),
                     "margin_capped": bool(margin_capped),
@@ -1910,6 +2052,7 @@ class QM_MVP(QCAlgorithm):
             )
             self.order_queue.enqueue(order_intent)
             self.submitted_lot_ids.add(lot_id)
+            self.reserved_entry_lots.add(lot_id)
             self.runtime_debug["order_intents_enqueued"] += 1
             self.runtime_debug["entry_orders_enqueued"] += 1
             self._trace_setup_event(
@@ -1920,6 +2063,7 @@ class QM_MVP(QCAlgorithm):
                 trade_day=str(today),
                 entry_stage=stage_min,
                 trigger=trigger,
+                sizing_price=sizing_price,
                 stop_price=stop_price,
                 qty=int(final_qty),
                 margin_capped=bool(margin_capped),
@@ -1931,6 +2075,8 @@ class QM_MVP(QCAlgorithm):
 
         now_est = self.Time
         now_utc = self.UtcTime
+        if now_utc.tzinfo is None:
+            now_utc = now_utc.replace(tzinfo=UTC)
 
         if self.current_day != now_est.date():
             self.current_day = now_est.date()
@@ -1938,13 +2084,30 @@ class QM_MVP(QCAlgorithm):
             self.blocked_lot_ids_today.clear()
             self.submitted_lot_ids.clear()
             self.opening_context_by_ticker.clear()
-            self._sorted_intents_by_day = {k: v for k, v in self._sorted_intents_by_day.items() if k >= self.current_day}
+            self._sorted_intents_by_day = {
+                k: v for k, v in self._sorted_intents_by_day.items() if k >= self.current_day
+            }
 
         self._process_exit_rules(data, now_est, now_utc)
         self._process_entry_rules(data, now_est, now_utc)
 
-        ready_intents = self.order_queue.pop_ready(now_utc)
-        if not self._is_rth_time(now_est, include_end=True):
+        ready_intents = []
+        for queued in self.order_queue.pop_ready(now_utc):
+            if (
+                queued.metadata.get("role") == "entry"
+                and queued.metadata.get("trade_day")
+                and queued.metadata["trade_day"] != str(self.current_day)
+            ):
+                self.reserved_entry_lots.discard(queued.metadata.get("setup_lot_id", ""))
+                continue
+            # A slice for another symbol must never execute a stale fill.
+            if hasattr(data, "Bars"):
+                symbol = self.symbol_map.get(queued.symbol)
+                if symbol not in data.Bars or getattr(data.Bars[symbol], "IsFillForward", False):
+                    self.order_queue.enqueue(queued)
+                    continue
+            ready_intents.append(queued)
+        if not self._is_regular_bar(now_est):
             defer_to = self._next_rth_open_utc(now_est)
             for intent in ready_intents:
                 role = str(intent.metadata.get("role", "entry")).lower()
@@ -1975,91 +2138,127 @@ class QM_MVP(QCAlgorithm):
             self._submit_order_intent(intent, now_utc)
 
     def OnOrderEvent(self, orderEvent: Any) -> None:  # noqa: N802
-        if int(orderEvent.Status) != 3:  # Filled
+        if not hasattr(self, "order_events"):
+            self.order_events = []
+        raw = snapshot_event(orderEvent, len(self.order_events) + 1, self.UtcTime)
+        self.order_events.append(raw)
+        if getattr(self, "_early_callbacks", None) is not None:
+            self._early_callbacks.append(raw)
+        else:
+            self._book_order_event(raw)
+
+    def _book_order_event(self, raw: dict[str, Any]) -> None:
+        oid = raw["order_id"]
+        status = raw["order_status"]
+        meta = self.order_meta.get(oid)
+        signed_qty = raw["fill_quantity"]
+        terminal = status in {"invalid", "rejected", "canceled", "filled"}
+        if signed_qty == 0:
+            if meta and terminal:
+                self._finish_order(meta, status)
             return
 
-        meta = self._extract_order_meta(orderEvent)
+        issues = []
         if not meta:
+            meta = self._untracked_order(oid)
+            issues.append("untracked_order")
+        elif meta.get("role") == "entry" and (
+            _safe_float(meta.get("stop_price")) <= 0 or not meta.get("trailing_ma_days")
+        ):
+            issues.append("missing_entry_risk")
+        side, role = ("BUY", "entry") if signed_qty > 0 else ("SELL", "exit")
+        ticker = raw["symbol"] or meta.get("symbol", "")
+        if side != meta.get("side", side) or role != meta.get("role", role) or ticker != meta.get("symbol", ticker):
+            issues.append("intent_mismatch")
+        if status not in {"partiallyfilled", "filled"}:
+            issues.append("unexpected_fill_status")
+        if not raw["order_event_id"]:
+            issues.append("missing_order_event_id")
+        if raw["fee"] is None or raw["fee_currency"] not in {"", "USD"}:
+            issues.append("unverified_fee")
+
+        qty = abs(signed_qty)
+        lot_id = str(meta.get("setup_lot_id", ""))
+        slippage_bps = float(self.run_config.execution.slippage_bps)
+        slip_per_share = getattr(self, "slippage_by_order", {}).get(oid)
+        if slip_per_share is None and slippage_bps:
+            issues.append("unverified_slippage")
+        fill = {
+            **raw,
+            "experiment_id": self.runtime_experiment_id,
+            "symbol": ticker,
+            "side": side,
+            "role": role,
+            "setup_type": str(meta.get("setup_type", "unknown")),
+            "setup_lot_id": lot_id,
+            "entry_stage": int(meta.get("entry_stage", 0) or 0),
+            "stop_mode": str(meta.get("stop_mode", "")),
+            "stop_price": meta.get("stop_price"),
+            "trailing_ma_days": meta.get("trailing_ma_days"),
+            "scan_day": str(meta.get("scan_day", "")),
+            "trade_day": str(meta.get("trade_day", "")),
+            "intent_id": meta.get("intent_id"),
+            "order_type": meta.get("order_type", "MARKET"),
+            "order_tag": meta.get("order_tag", ""),
+            "signal_ts_utc": utc_iso(meta.get("signal_ts_utc")),
+            "submit_ts_utc": utc_iso(meta.get("submit_ts_utc")),
+            "fill_ts_utc": raw["event_ts_utc"],
+            "qty": qty,
+            "slippage": (slip_per_share or 0.0) * qty,
+            "slippage_bps": slippage_bps,
+            "exit_reason": str(meta.get("exit_reason", "")),
+            "leakage_guard": str(meta.get("leakage_guard", "strict_t_plus_1")),
+            "rule_version": str(meta.get("rule_version", "")),
+            "execution_issues": issues,
+        }
+        # Export the signed execution as received even when there is no matching
+        # local position. The matcher accounts for any unmatched qty and fee.
+        self.fill_events.append(fill)
+        if not isinstance(qty, int):
+            issues.append("non_integer_qty")
             return
-
-        oid = int(orderEvent.OrderId)
-        raw_fill_qty = int(orderEvent.FillQuantity)
-        if raw_fill_qty == 0:
+        if not hasattr(self, "_seen_event_ids"):
+            self._seen_event_ids = set()
+        key = oid, raw["order_event_id"]
+        if key[1] and key in self._seen_event_ids:
+            issues.append("duplicate_order_event")
             return
+        self._seen_event_ids.add(key)
+        if "remaining_qty" in meta:
+            if qty > meta["remaining_qty"]:
+                issues.append("order_overfill")
+            meta["remaining_qty"] = max(0, meta["remaining_qty"] - qty)
+            if status == "filled" and meta["remaining_qty"]:
+                issues.append("incomplete_order_quantity")
 
-        side = str(meta.get("side", "BUY")).upper()
-        role = str(meta.get("role", "entry")).lower()
-        if role not in {"entry", "exit"}:
-            role = "entry" if side == "BUY" else "exit"
-
-        qty_abs = abs(raw_fill_qty)
-        ticker = str(meta.get("symbol", "") or getattr(orderEvent, "Symbol", "") or "").upper()
         if role == "exit":
-            qty_abs = self._apply_exit_fill(ticker, qty_abs, meta)
-            if qty_abs <= 0:
-                return
-            lot_id = str(meta.get("setup_lot_id", ""))
+            consumed = self._apply_exit_fill(ticker, qty, meta)
+            if consumed < qty:
+                issues.append("local_position_underflow")
             if lot_id:
-                self.pending_exit_qty_by_lot[lot_id] = max(0, self.pending_exit_qty_by_lot.get(lot_id, 0) - qty_abs)
+                self._release_exit_qty(lot_id, qty)
             self.runtime_debug["exit_fills"] += 1
         else:
-            self._apply_entry_fill(ticker, qty_abs, float(orderEvent.FillPrice), meta)
+            fill_time = datetime.fromisoformat(raw["event_ts_utc"]).astimezone(ZoneInfo("America/New_York"))
+            self._apply_entry_fill(ticker, qty, raw["fill_price"], {**meta, "fill_day": fill_time.date()})
             self.runtime_debug["entry_fills"] += 1
+            if lot_id and raw["fill_price"] <= float(meta.get("stop_price") or 0):
+                self._queue_breached_stop(meta, qty, datetime.fromisoformat(raw["event_ts_utc"]))
 
-        fee = 0.0
-        try:
-            fee = float(orderEvent.OrderFee.Value.Amount)
-        except builtins.Exception:
-            try:
-                fee = float(orderEvent.OrderFee.Amount)
-            except builtins.Exception:
-                fee = 0.0
-
-        signal_ts = meta.get("signal_ts_utc")
-        submit_ts = meta.get("submit_ts_utc")
-        signal_ts_iso = signal_ts.isoformat() if isinstance(signal_ts, datetime) else str(signal_ts or "")
-        submit_ts_iso = submit_ts.isoformat() if isinstance(submit_ts, datetime) else str(submit_ts or "")
-
-        self.fill_events.append(
-            {
-                "experiment_id": self.runtime_experiment_id,
-                "order_id": oid,
-                "symbol": ticker,
-                "side": "SELL" if role == "exit" else "BUY",
-                "role": role,
-                "setup_type": str(meta.get("setup_type", "unknown")),
-                "setup_lot_id": str(meta.get("setup_lot_id", "")),
-                "entry_stage": int(meta.get("entry_stage", 0) or 0),
-                "stop_mode": str(meta.get("stop_mode", "")),
-                "scan_day": str(meta.get("scan_day", "")),
-                "trade_day": str(meta.get("trade_day", "")),
-                "order_type": "MARKET",
-                "signal_ts_utc": signal_ts_iso,
-                "submit_ts_utc": submit_ts_iso,
-                "fill_ts_utc": str(self.UtcTime),
-                "qty": int(qty_abs),
-                "fill_quantity": -int(qty_abs) if role == "exit" else int(qty_abs),
-                "fill_price": float(orderEvent.FillPrice),
-                "fee": fee,
-                "slippage": 0.0,
-                "exit_reason": str(meta.get("exit_reason", "")),
-                "leakage_guard": str(meta.get("leakage_guard", "strict_t_plus_1")),
-                "rule_version": str(meta.get("rule_version", "")),
-            }
-        )
+        if terminal:
+            self._finish_order(meta, status)
 
     def OnEndOfAlgorithm(self) -> None:  # noqa: N802
         results_dir = Path("/Lean/Results")
         results_dir.mkdir(parents=True, exist_ok=True)
 
-        fills_sorted = sorted(
-            self.fill_events,
-            key=lambda item: (
-                str(item.get("fill_ts_utc", "")),
-                int(item.get("order_id", 0)),
-                str(item.get("symbol", "")),
-            ),
+        (results_dir / "lean_order_events_raw.json").write_text(
+            json.dumps(self.order_events, indent=2, sort_keys=True), encoding="utf-8"
         )
+        (results_dir / "lean_order_intents.json").write_text(
+            json.dumps(list(self.order_intents.values()), indent=2, sort_keys=True, default=str), encoding="utf-8"
+        )
+        fills_sorted = sorted(self.fill_events, key=lambda fill: (fill["fill_ts_utc"], fill["event_seq"]))
         fills_path = results_dir / "lean_fills_raw.json"
         fills_path.write_text(json.dumps(fills_sorted, indent=2, sort_keys=True, default=str), encoding="utf-8")
 
@@ -2067,6 +2266,15 @@ class QM_MVP(QCAlgorithm):
         trades_path = results_dir / "lean_trades_raw.json"
         trades_path.write_text(json.dumps(trades, indent=2, sort_keys=True, default=str), encoding="utf-8")
 
+        self.runtime_debug["local_positions_end"] = {
+            ticker: sum(pos.qty_open for _, pos in self._lots_for_symbol(ticker))
+            for ticker in {pos.symbol for pos in self.positions_by_lot.values()}
+        }
+        self.runtime_debug["lean_positions_end"] = {
+            ticker: float(self.Portfolio[symbol].Quantity)
+            for ticker, symbol in self.symbol_map.items()
+            if self.Portfolio[symbol].Quantity
+        }
         debug_path = results_dir / "lean_runtime_debug.json"
         debug_path.write_text(json.dumps(self.runtime_debug, indent=2, sort_keys=True), encoding="utf-8")
 

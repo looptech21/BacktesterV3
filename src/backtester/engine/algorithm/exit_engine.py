@@ -7,11 +7,13 @@ Runs inside the LEAN Docker container alongside QM_MVP.py.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from backtester.analysis.sessions import regular_close_minute, us_equity_sessions
 from backtester.models import OrderIntent
 
 
@@ -88,11 +90,7 @@ def evaluate_intraday_stop(
 
 
 def _is_open_window(now_est: datetime) -> bool:
-    return now_est.hour == 9 and now_est.minute <= 35
-
-
-def _is_close_window(now_est: datetime) -> bool:
-    return (now_est.hour == 15 and now_est.minute >= 58) or now_est.hour > 15
+    return now_est.hour == 9 and 30 <= now_est.minute <= 35
 
 
 def evaluate_partial_exit(
@@ -100,6 +98,8 @@ def evaluate_partial_exit(
     now_est: datetime,
     config: Any,
     *,
+    now_utc: datetime | None = None,
+    close_window: bool | None = None,
     bar_step_minutes: int = 1,
 ) -> OrderIntent | None:
     if position.qty_open <= 1:
@@ -111,26 +111,39 @@ def evaluate_partial_exit(
 
     partial_day = int(getattr(config, "partial_exit_day", 3))
     partial_fraction = float(getattr(config, "partial_exit_fraction", 0.3333))
-    if (now_est.date() - position.entry_day).days < partial_day:
+    if len(us_equity_sessions(position.entry_day + timedelta(days=1), now_est.date())) < partial_day:
         return None
 
     partial_exit_time = str(getattr(config, "partial_exit_time", "any_bar"))
     if partial_exit_time == "open" and not _is_open_window(now_est):
         return None
-    if partial_exit_time == "close_window" and not _is_close_window(now_est):
-        return None
+    if partial_exit_time == "close_window":
+        if close_window is None:
+            remaining = regular_close_minute(now_est.date()) - now_est.hour * 60 - now_est.minute
+            close_window = bar_step_minutes < remaining <= 2 * bar_step_minutes
+        if not close_window:
+            return None
 
     qty = max(1, int(round(position.qty_open * partial_fraction)))
     if qty >= position.qty_open:
         qty = max(1, position.qty_open - 1)
-    signal_ts = now_est.astimezone(timezone.utc) if now_est.tzinfo else now_est.replace(tzinfo=timezone.utc)
+    # LEAN's Time can be a naive New York wall clock. Use its separate UTC
+    # clock for all deadlines, including calls around a date or DST change.
+    if now_utc is None:
+        local = now_est if now_est.tzinfo else now_est.replace(tzinfo=ZoneInfo("America/New_York"))
+        now_utc = local.astimezone(UTC)
     return _base_exit_intent(
         position=position,
-        signal_ts_utc=signal_ts,
+        signal_ts_utc=now_utc,
         qty=qty,
         reason=f"partial_exit_day_{partial_day}",
         bar_step_minutes=bar_step_minutes,
     )
+
+
+def regular_close_utc(day: date) -> datetime:
+    local = datetime.combine(day, datetime.min.time(), tzinfo=ZoneInfo("America/New_York"))
+    return (local + timedelta(minutes=regular_close_minute(day))).astimezone(UTC)
 
 
 def evaluate_daily_ma_exit(
@@ -140,6 +153,7 @@ def evaluate_daily_ma_exit(
     *,
     ma_exit_execution: str = "next_open",
     trailing_switch_mode: str = "always",
+    available_at: datetime | None = None,
 ) -> ExitPlan | None:
     if position.qty_open <= 0:
         return None
@@ -162,19 +176,13 @@ def evaluate_daily_ma_exit(
     if not pd.notna(ma):
         return None
 
-    if trailing_switch_mode == "ma_above_initial_stop":
-        if ma <= position.initial_stop:
-            return None
+    if trailing_switch_mode == "ma_above_initial_stop" and ma <= position.initial_stop:
+        return None
 
     if last_close < ma:
-        if ma_exit_execution == "moc":
-            signal_ts_utc = datetime.combine(scan_day, datetime.min.time(), tzinfo=timezone.utc).replace(
-                hour=20, minute=58
-            )
-        else:
-            signal_ts_utc = datetime.combine(scan_day, datetime.min.time(), tzinfo=timezone.utc).replace(
-                hour=23, minute=59
-            )
-        reason = "daily_ma_exit" if ma_exit_execution == "next_open" else "daily_ma_exit_moc"
+        if ma_exit_execution != "next_open":
+            raise ValueError("Unsupported daily exit timing")
+        signal_ts_utc = available_at or regular_close_utc(scan_day)
+        reason = "daily_ma_exit"
         return ExitPlan(reason=reason, signal_ts_utc=signal_ts_utc, qty=position.qty_open)
     return None

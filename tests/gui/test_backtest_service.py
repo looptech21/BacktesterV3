@@ -240,12 +240,43 @@ def test_load_run_artifacts_builds_setup_decisions_for_legacy_run(tmp_path):
     write_json(run_dir / "setup_trace.json", setup_trace)
     write_json(run_dir / "lean_fills_normalized.json", [])
 
+    before = {p.name: p.read_bytes() for p in run_dir.iterdir()}
     artifacts = service.load_run_artifacts(run_dir)
     assert len(artifacts["setup_decisions"]) == 1
     assert artifacts["setup_decisions"][0]["status"] == "rejected"
     assert artifacts["setup_decision_summary"].get("total_candidates") == 1
 
-    # On-demand build persists files for subsequent fast loads.
-    assert (run_dir / "setup_decisions.json").exists()
-    assert (run_dir / "setup_decision_summary.json").exists()
-    assert (run_dir / "scanner_rejections.json").exists()
+    assert {p.name: p.read_bytes() for p in run_dir.iterdir()} == before
+
+
+def test_sweep_mixed_outcomes_survive_restart(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    root = tmp_path / "gui"
+    service = BacktestService(init_app_state(root))
+    configs = [
+        (name, {}, _sample_config(root).model_copy(update={"run_name": name})) for name in ["one", "two", "three"]
+    ]
+
+    def run(config, **kwargs):
+        if config.run_name == "three":
+            raise ValueError("lost connection")
+        success = _make_success_result(config, root / config.run_name)
+        return replace(success, status="skipped", error="engine missing") if config.run_name == "two" else success
+
+    monkeypatch.setattr(backtest_service_module, "run_pipeline", run)
+
+    async def scenario():
+        job_id = service.start_sweep(configs, "group")
+        assert [r.status for r in init_app_state(root).db.list_runs_by_sweep_group("group")] == ["queued"] * 3
+        await service.get_job(job_id).task
+        assert service.get_job(job_id).status == "error"
+
+    asyncio.run(scenario())
+    db = init_app_state(root).db
+    rows = db.list_runs_by_sweep_group("group")
+    assert [r.status for r in rows] == ["ok", "skipped", "error"]
+    assert [r.error for r in rows] == [None, "engine missing", "lost connection"]
+    assert rows[2].run_dir == ""
+    (group,) = db.list_sweep_groups_stats()
+    assert (group["ok_count"], group["skipped_count"], group["error_count"]) == (1, 1, 1)

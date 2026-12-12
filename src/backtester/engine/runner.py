@@ -9,22 +9,21 @@ from __future__ import annotations
 import json
 import platform
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Callable, Literal
+from typing import Any, Literal
 
 from backtester.analysis.setup_decisions import build_and_persist_setup_decision_artifacts
 from backtester.config import RunConfig
-from backtester.engine.data_converter import ConversionConfig, ConversionReport, convert_parquet_to_lean
+from backtester.engine.data_converter import ConversionConfig, convert_parquet_to_lean
 from backtester.engine.lean_ingest import load_lean_fills
 from backtester.engine.lean_runner import LeanResult, run_lean
 from backtester.engine.trade_matcher import MatchingResult, match_trades_fifo
-from backtester.analysis.metrics import compute_metrics_from_trades
-from backtester.experiment import experiment_id
+from backtester.experiment import execution_evidence, experiment_id, source_fingerprint
 from backtester.io_utils import write_json
-
 
 # ---------------------------------------------------------------------------
 # Result types
@@ -68,7 +67,7 @@ ProgressCallback = Callable[[str, str, float | None], None]
 
 
 def _build_run_dir(output_root: Path, run_name: str, exp_id: str) -> Path:
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     run_dir = output_root / f"{run_name}_{ts}_{exp_id[:10]}"
     idx = 0
     while True:
@@ -114,7 +113,9 @@ def _stage_convert(
 ) -> StageResult:
     """Stage 1: Convert parquet OHLCV data to LEAN minute format."""
     if not config.runner.auto_convert_data:
-        return StageResult(stage="convert", status="skipped", duration_ms=0, detail={"reason": "auto_convert_data=false"})
+        return StageResult(
+            stage="convert", status="skipped", duration_ms=0, detail={"reason": "auto_convert_data=false"}
+        )
 
     if dry_run:
         return StageResult(stage="convert", status="skipped", duration_ms=0, detail={"reason": "dry_run"})
@@ -124,8 +125,13 @@ def _stage_convert(
 
     t0 = perf_counter()
     try:
-        conv_config = _to_conversion_config(config, tickers)
+        from dataclasses import replace
+
+        conv_config = replace(_to_conversion_config(config, tickers), lean_data_root=run_dir / "lean_data")
         report = convert_parquet_to_lean(conv_config)
+        write_json(run_dir / "data_quality.json", report.quality)
+        if report.quality["errors"] or report.unreadable_files:
+            raise ValueError(f"Invalid source data: {report.quality['errors'][:10]}")
         duration = int((perf_counter() - t0) * 1000)
         return StageResult(
             stage="convert",
@@ -142,6 +148,7 @@ def _stage_convert(
                 "unreadable_file_samples": report.unreadable_file_samples or [],
                 "source_layout": conv_config.source_layout,
                 "lean_feed_scope": conv_config.lean_feed_scope,
+                "source_minutes": report.quality["source_minutes"],
             },
         )
     except Exception as exc:
@@ -176,7 +183,7 @@ def _stage_lean(
                 stage="lean",
                 status="ok",
                 duration_ms=duration,
-                detail={"runner": result.runner, "returncode": result.returncode},
+                detail={"runner": result.runner, "returncode": result.returncode, "image": result.image},
             ), result
         elif result.status == "skipped":
             return StageResult(
@@ -237,12 +244,14 @@ def _stage_match(
         duration = int((perf_counter() - t0) * 1000)
         return StageResult(
             stage="match",
-            status="ok",
+            status="error" if result.violations else "ok",
+            error=f"{len(result.violations)} matching violations" if result.violations else None,
             duration_ms=duration,
             detail={
                 "num_fills": result.num_fills,
                 "num_closed_trades": result.num_closed_trades,
                 "num_open_lots_end": result.num_open_lots_end,
+                "open_qty_end": result.open_qty_end,
                 "violations_count": len(result.violations),
             },
         ), result
@@ -252,29 +261,75 @@ def _stage_match(
         return StageResult(stage="match", status="error", duration_ms=duration, error=str(exc)), empty
 
 
-def _stage_metrics(
-    trades: list[dict[str, Any]],
+def _check_execution(
+    run_dir: Path,
+    fills: list[dict],
+    matching: MatchingResult,
     config: RunConfig,
-    *,
-    progress: ProgressCallback | None = None,
-) -> tuple[StageResult, dict[str, Any]]:
-    """Stage 5: Compute backtest metrics from matched trades."""
-    if progress:
-        progress("metrics", "Computing metrics...", None)
+    exp_id: str,
+) -> list[str]:
+    from collections import Counter
 
-    t0 = perf_counter()
-    try:
-        metrics = compute_metrics_from_trades(trades, initial_cash=config.execution.initial_cash)
-        duration = int((perf_counter() - t0) * 1000)
-        return StageResult(
-            stage="metrics",
-            status="ok",
-            duration_ms=duration,
-            detail={"num_trades": len(trades)},
-        ), metrics
-    except Exception as exc:
-        duration = int((perf_counter() - t0) * 1000)
-        return StageResult(stage="metrics", status="error", duration_ms=duration, error=str(exc)), {}
+    from backtester.engine.data_converter import is_real_bar_end
+    from backtester.engine.lean_ingest import reconcile_lean_events, reconcile_order_journals
+
+    issues = reconcile_lean_events(run_dir, fills, max_error_rate=config.execution.max_order_error_rate)
+    issues.extend(reconcile_order_journals(run_dir, fills))
+    if config.execution.force_flatten_on_end and matching.open_qty_end:
+        issues.append("Mandatory end-of-run liquidation incomplete")
+    quantities = Counter()
+    commissions = Counter()
+    for item in fills:
+        quantities[item["order_id"]] += item["qty"]
+        commissions[item["order_id"]] += item["fee"]
+        if item["experiment_id"] != exp_id:
+            issues.append(f"Wrong experiment in fill {item['order_id']}")
+        if not is_real_bar_end(run_dir / "lean_data", item["symbol"], datetime.fromisoformat(item["fill_ts_utc"])):
+            issues.append(f"Fill without corresponding source bar: {item['order_id']}")
+    for oid, quantity in quantities.items():
+        target = max(config.execution.min_commission, quantity * config.execution.commission_per_share)
+        if abs(commissions[oid] - target) > 1e-8:
+            issues.append(f"Commission differs from configured amount for order {oid}")
+    debug = json.loads((run_dir / "lean_runtime_debug.json").read_bytes())
+    positions = Counter()
+    for lot in matching.open_lots:
+        positions[lot["symbol"]] += lot["remaining_qty"]
+    for key in ("local_positions_end", "lean_positions_end"):
+        if debug.get(key) != dict(positions):
+            issues.append(f"Unreconciled final holdings: {key}")
+    return issues
+
+
+def _preflight(config: RunConfig, tickers: list[str]) -> None:
+    if not tickers:
+        raise ValueError(f"Universe mode '{config.universe.mode}' resolved zero symbols")
+    from backtester.engine.data_converter import source_interval_minutes
+
+    if config.universe.mode == "all":
+        raise ValueError("Historical universe eligibility not certified. Select an explicit fixed list.")
+    if not config.runner.auto_convert_data:
+        raise ValueError("Unverified external ZIPs are unsupported. Enable conversion.")
+    if not config.execution.long_only:
+        raise ValueError("Only long-only accounting has been implemented")
+    if config.data.timestamp_alignment != "auto":
+        raise ValueError("Only source interval-start timestamps with auto alignment are supported")
+    if config.execution.exit_session_scope != "rth_only" or config.execution.order_session_scope != "rth_only":
+        raise ValueError("Extended hours execution is not validated. Use rth_only for orders and exits.")
+    if (config.data.timezone, config.data.rth_start, config.data.rth_end) != ("America/New_York", "09:30", "16:00"):
+        raise ValueError("Only regular US equity hours in New York are validated")
+    step = source_interval_minutes(config.data.parquet_root)
+    for setup in (config.setups.episodic_pivot, config.setups.common_breakout):
+        if not setup.enabled:
+            continue
+        if setup.ma_exit_execution == "moc":
+            raise ValueError("MOC is disabled until auction timing is validated")
+        if any(minutes % step for minutes in setup.entry_ladder_minutes):
+            raise ValueError(
+                f"Entry windows must use whole {step}-minute bars. Select finer data or compatible windows."
+            )
+    ep = config.setups.episodic_pivot
+    if ep.enabled and ep.opening_volume_window_minutes % step:
+        raise ValueError("Opening volume window must use whole source bars")
 
 
 # ---------------------------------------------------------------------------
@@ -295,7 +350,7 @@ def _build_manifest(
 ) -> dict[str, Any]:
     return {
         "experiment_id": exp_id,
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "timestamp_utc": datetime.now(UTC).isoformat(),
         "schema_version": config.schema_version,
         "run_name": config.run_name,
         "run_dir": str(run_dir),
@@ -344,154 +399,145 @@ def run_pipeline(
     if output_root is None:
         output_root = Path(config.output.dir).resolve()
 
-    tickers = config.resolved_tickers()
+    run_dir = _build_run_dir(output_root, config.run_name, experiment_id(config))
     exp_id = experiment_id(config)
-    run_dir = _build_run_dir(output_root, config.run_name, exp_id)
-
-    # Save config to run directory
-    config_dump = config.model_dump(mode="json")
-    write_json(run_dir / "run_config.json", config_dump)
-
+    write_json(run_dir / "run_config.json", config.model_dump(mode="json"))
     stages: list[StageResult] = []
+    trades: list[dict] = []
+    tickers: list[str] = []
+    metrics: dict = {}
+    quality: dict = {}
+    image = None
+    source = source_fingerprint(repo_root)
 
-    if config.universe.mode == "all" and not tickers:
-        error_message = (
-            "Universe mode 'all' resolved zero symbols for the selected parquet root and period. "
-            "Check data.parquet_root and period range."
-        )
-        stage = StageResult(
-            stage="convert",
-            status="error",
-            duration_ms=0,
-            detail={
-                "parquet_root": str(config.data.parquet_root),
-                "start_date": str(config.period.start_date),
-                "end_date": str(config.period.end_date),
-                "universe_mode": config.universe.mode,
-            },
-            error=error_message,
-        )
-        stages.append(stage)
+    def finish(status, failure=None):
+        evidence = execution_evidence(repo_root, config, tickers, image, quality, source=source)
+        if status == "ok" and source_fingerprint(repo_root)["source_sha256"] != source["source_sha256"]:
+            status, failure = "error", "Source code changed during execution"
+            stages[-1] = StageResult("metrics", "error", stages[-1].duration_ms, error=failure)
+        if status != "ok":
+            metrics.update(quality_status="invalid", quality_reasons=[failure or status])
+        metrics["comparison_evidence"] = {k: evidence[k] for k in ("source_sha256", "data_sha256", "image", "tickers")}
+        if any(s.stage == "metrics" for s in stages):
+            write_json(run_dir / "metrics_summary.json", metrics)
         manifest = _build_manifest(
             exp_id=exp_id,
             config=config,
             run_dir=run_dir,
             stages=stages,
-            trades=[],
-            metrics={},
+            trades=trades,
+            metrics=metrics,
             tickers=tickers,
-            status="error",
+            status=status,
         )
+        manifest["execution_evidence"] = evidence
+        manifest["quality_status"] = metrics["quality_status"]
+        manifest["quality_reasons"] = metrics["quality_reasons"]
         write_json(run_dir / "run_manifest.json", manifest)
-        return RunResult(
-            experiment_id=exp_id,
-            run_name=config.run_name,
-            run_dir=run_dir,
-            config=config,
-            trades=[],
-            metrics={},
-            manifest=manifest,
-            status="error",
-            stages=stages,
-            error=error_message,
-        )
+        return RunResult(exp_id, config.run_name, run_dir, config, trades, metrics, manifest, status, stages, failure)
 
-    # Stage 1: Convert Data
-    stage1 = _stage_convert(config, tickers, run_dir, progress=progress_callback, dry_run=dry_run)
-    stages.append(stage1)
-    if stage1.status == "error":
-        manifest = _build_manifest(
-            exp_id=exp_id, config=config, run_dir=run_dir, stages=stages,
-            trades=[], metrics={}, tickers=tickers, status="error",
-        )
-        write_json(run_dir / "run_manifest.json", manifest)
-        return RunResult(
-            experiment_id=exp_id, run_name=config.run_name, run_dir=run_dir,
-            config=config, trades=[], metrics={}, manifest=manifest,
-            status="error", stages=stages, error=f"Convert stage failed: {stage1.error}",
-        )
-
-    # Stage 2: Run LEAN
-    stage2, lean_result = _stage_lean(config, run_dir, exp_id, repo_root, progress=progress_callback, dry_run=dry_run)
-    stages.append(stage2)
-    if stage2.status == "error":
-        manifest = _build_manifest(
-            exp_id=exp_id, config=config, run_dir=run_dir, stages=stages,
-            trades=[], metrics={}, tickers=tickers, status="error",
-        )
-        write_json(run_dir / "run_manifest.json", manifest)
-        return RunResult(
-            experiment_id=exp_id, run_name=config.run_name, run_dir=run_dir,
-            config=config, trades=[], metrics={}, manifest=manifest,
-            status="error", stages=stages, error=f"LEAN stage failed: {stage2.error}",
-        )
-    if stage2.status == "skipped":
-        manifest = _build_manifest(
-            exp_id=exp_id, config=config, run_dir=run_dir, stages=stages,
-            trades=[], metrics={}, tickers=tickers, status="skipped",
-        )
-        write_json(run_dir / "run_manifest.json", manifest)
-        return RunResult(
-            experiment_id=exp_id, run_name=config.run_name, run_dir=run_dir,
-            config=config, trades=[], metrics={}, manifest=manifest,
-            status="skipped", stages=stages, error=stage2.detail.get("reason", "LEAN skipped"),
-        )
-
-    # Stage 3: Parse Results
-    stage3, fills = _stage_parse(run_dir, progress=progress_callback)
-    stages.append(stage3)
-
-    # Stage 4: Match Trades
-    stage4, matching = _stage_match(fills, progress=progress_callback)
-    stages.append(stage4)
-    trades = matching.trades
-
-    # Save trade artifacts
-    write_json(run_dir / "lean_fills_normalized.json", fills)
-    write_json(run_dir / "trades.json", trades)
-    if matching.violations:
-        write_json(run_dir / "matching_violations.json", matching.violations)
-
-    # Build setup decision artifacts from setup trace + fills + matched trades.
-    # This is observability-only; pipeline remains non-fatal if artifact build fails.
     try:
-        decision_artifacts = build_and_persist_setup_decision_artifacts(run_dir)
-        setup_decisions = decision_artifacts.get("setup_decisions", [])
-        scanner_rejections = decision_artifacts.get("scanner_rejections", [])
-        summary_payload = decision_artifacts.get("setup_decision_summary", {})
-        stage4.detail["setup_decisions_count"] = len(setup_decisions) if isinstance(setup_decisions, list) else 0
-        stage4.detail["scanner_rejections_count"] = (
-            len(scanner_rejections) if isinstance(scanner_rejections, list) else 0
-        )
-        if isinstance(summary_payload, dict):
-            stage4.detail["setup_decisions_status_counts"] = dict(summary_payload.get("status_counts", {}))
+        if not dry_run and config.universe.mode == "all":
+            raise ValueError("Historical universe eligibility not certified. Select an explicit fixed list.")
+        tickers = config.resolved_tickers()
+        if not tickers or not dry_run:
+            _preflight(config, tickers)
     except Exception as exc:
-        stage4.detail["setup_decisions_warning"] = f"Failed to build setup decision artifacts: {exc}"
-
-    # Stage 5: Compute Metrics
-    stage5, metrics = _stage_metrics(trades, config, progress=progress_callback)
-    stages.append(stage5)
-    write_json(run_dir / "metrics_summary.json", metrics)
-
-    # Build and save manifest
-    overall_status: Literal["ok", "error", "skipped"] = "ok"
-    if any(s.status == "error" for s in stages):
-        overall_status = "error"
-
-    manifest = _build_manifest(
-        exp_id=exp_id, config=config, run_dir=run_dir, stages=stages,
-        trades=trades, metrics=metrics, tickers=tickers, status=overall_status,
+        stages.append(StageResult("convert", "error", 0, error=str(exc)))
+        return finish("error", str(exc))
+    convert = _stage_convert(config, tickers, run_dir, progress=progress_callback, dry_run=dry_run)
+    stages.append(convert)
+    report = run_dir / "data_quality.json"
+    if report.is_file():
+        quality = json.loads(report.read_bytes())
+    if convert.status == "error":
+        return finish("error", convert.error)
+    runtime = config.model_copy(
+        update={
+            "universe": config.universe.model_copy(
+                update={"mode": "custom_list", "tickers_csv": None, "tickers": tickers}
+            ),
+            "data": config.data.model_copy(update={"lean_data_root": run_dir / "lean_data"}),
+        }
     )
-    write_json(run_dir / "run_manifest.json", manifest)
+    lean, response = _stage_lean(runtime, run_dir, exp_id, repo_root, progress=progress_callback, dry_run=dry_run)
+    image = response.image if response else None
+    stages.append(lean)
+    if lean.status != "ok":
+        return finish(lean.status, lean.error or lean.detail.get("reason"))
+    parse, fills = _stage_parse(run_dir, progress=progress_callback)
+    stages.append(parse)
+    if parse.status != "ok":
+        return finish("error", parse.error)
+    write_json(run_dir / "lean_fills_normalized.json", fills)
+    match, matched = _stage_match(fills, progress=progress_callback)
+    stages.append(match)
+    trades = matched.trades
+    write_json(run_dir / "trades.json", trades)
+    write_json(run_dir / "open_lots.json", matched.open_lots)
+    if matched.violations:
+        write_json(run_dir / "matching_violations.json", matched.violations)
+    try:
+        issues = _check_execution(run_dir, fills, matched, config, exp_id)
+    except Exception as exc:
+        issues = [f"Reconciliation incomplete: {exc}"]
+    match.detail["execution_issues"] = issues
+    if issues or match.status == "error":
+        message = match.error or issues[0]
+        stages[-1] = StageResult("match", "error", match.duration_ms, match.detail, message)
+        return finish("error", message)
 
-    return RunResult(
-        experiment_id=exp_id,
-        run_name=config.run_name,
-        run_dir=run_dir,
-        config=config,
-        trades=trades,
-        metrics=metrics,
-        manifest=manifest,
-        status=overall_status,
-        stages=stages,
-    )
+    reasons = list(quality.get("warnings", []))
+    decisions = []
+    try:
+        from backtester.engine.lean_ingest import _load_json_list
+
+        _load_json_list(run_dir / "setup_trace.json")
+        artifacts = build_and_persist_setup_decision_artifacts(run_dir)
+        decisions = artifacts["setup_decisions"]
+        match.detail.update(
+            setup_decisions_count=len(decisions),
+            scanner_rejections_count=len(artifacts["scanner_rejections"]),
+            setup_decisions_status_counts=artifacts["setup_decision_summary"]["status_counts"],
+        )
+    except Exception as exc:
+        message = f"Setup decisions unavailable: {exc}"
+        stages[-1] = StageResult("match", "error", match.duration_ms, match.detail, message)
+        return finish("error", message)
+    t0 = perf_counter()
+    try:
+        from backtester.analysis.metrics import compute_run_metrics
+
+        if progress_callback:
+            progress_callback("metrics", "Reconciling portfolio and trade metrics...", None)
+        marks = json.loads((run_dir / "QM_MVP.json").read_bytes())["charts"]["Strategy Equity"]["series"]["Equity"][
+            "values"
+        ]
+        if not isinstance(marks, list) or not marks:
+            raise ValueError("Missing portfolio equity history")
+        sessions = sorted(set.intersection(*(set(symbol["session_dates"]) for symbol in quality["symbols"].values())))
+        metrics = compute_run_metrics(
+            trades, fills=fills, run_dir=run_dir, config=config, setup_decisions=decisions, source_sessions=sessions
+        )
+        reasons.extend(metrics.get("portfolio_reasons", []))
+        if metrics.get("portfolio_status") != "complete":
+            reasons.append("Portfolio coverage incomplete")
+        if not image:
+            reasons.append("Unknown image")
+        if matched.open_qty_end:
+            reasons.append("Open position at end of period")
+        if not trades:
+            reasons.append("No closed trades")
+        # Universe membership derived from annual summaries cannot certify a historical selection.
+        root = Path(config.data.parquet_root).parent.parent
+        if not (root / "manifests" / "selected_minutes.json").is_file():
+            reasons.append("Fixed-list diagnostics only: historical eligibility not independently established")
+        # No strategy/data scope has yet passed the independent M4 review.
+        reasons.append("M4 strategy validation pending. Diagnostic use only.")
+        metrics["quality_status"] = "no_trades" if not fills else "restricted"
+        metrics["quality_reasons"] = list(dict.fromkeys(reasons))
+        stages.append(StageResult("metrics", "ok", int((perf_counter() - t0) * 1000), {"num_trades": len(trades)}))
+    except Exception as exc:
+        stages.append(StageResult("metrics", "error", int((perf_counter() - t0) * 1000), error=str(exc)))
+        return finish("error", str(exc))
+    return finish("ok")

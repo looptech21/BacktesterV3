@@ -23,7 +23,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validat
 
 from backtester.paths import FROZEN_DATASET_ROOT, SPLIT_EVENTS_FILE, host_path, is_frozen_dataset_path
 
-_FROZEN = ConfigDict(frozen=True)
+_FROZEN = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 HostPath = Annotated[Path, AfterValidator(host_path)]
 
 
@@ -150,11 +150,12 @@ class CommonBreakoutConfig(BaseModel):
     model_config = _FROZEN
 
     enabled: bool = True
-    impulse_lookback_days: int = 63
+    allow_scale_in: bool = False
+    impulse_lookback_days: int = Field(default=63, ge=1)
     min_impulse_return_pct: float = 50.0
     min_3m_return_pct: float | None = 40.0
-    consolidation_min_days: int = 10
-    consolidation_max_days: int = 40
+    consolidation_min_days: int = Field(default=10, ge=1)
+    consolidation_max_days: int = Field(default=40, ge=1)
     max_consolidation_depth_pct: float = 25.0
     require_orderly_lows: bool = True
     consolidation_low_tolerance_pct: float = 2.0
@@ -168,15 +169,23 @@ class CommonBreakoutConfig(BaseModel):
     entry_ladder_minutes: list[int] = Field(default_factory=lambda: [1, 5, 60])
     stop_mode: Literal["running_lod", "running_lod_at_entry", "dminus1_open", "dminus1_low"] = "running_lod"
     stop_cap_mode: Literal["hard", "warn", "off"] = "hard"
-    atr_period: int = 14
-    adr_period: int = 21
-    max_stop_multiple: float = 1.0
-    partial_exit_day: int = 3
-    partial_exit_fraction: float = 0.3333
+    atr_period: int = Field(default=14, ge=1)
+    adr_period: int = Field(default=21, ge=1)
+    max_stop_multiple: float = Field(default=1.0, gt=0)
+    partial_exit_day: int = Field(default=3, ge=1)
+    partial_exit_fraction: float = Field(default=0.3333, gt=0, lt=1)
     partial_exit_time: Literal["any_bar", "open", "close_window"] = "any_bar"
     move_stop_to_be_after_partial: bool = True
-    trailing_ma_days: int = 10
+    trailing_ma_days: int = Field(default=10, ge=2)
     ma_exit_execution: Literal["next_open", "moc"] = "next_open"
+
+    @model_validator(mode="after")
+    def validate_consolidation(self) -> CommonBreakoutConfig:
+        if self.consolidation_min_days > self.consolidation_max_days:
+            raise ValueError("Consolidation minimum cannot exceed maximum")
+        if not self.ma_alignment_periods or min(self.ma_alignment_periods) < 1:
+            raise ValueError("MA periods must be positive")
+        return self
 
     @field_validator("entry_ladder_minutes")
     @classmethod
@@ -184,8 +193,8 @@ class CommonBreakoutConfig(BaseModel):
         ordered: list[int] = []
         for item in value:
             minute = int(item)
-            if minute <= 0:
-                raise ValueError("entry_ladder_minutes values must be > 0")
+            if not 0 < minute < 390:
+                raise ValueError("Entry windows must be shorter than a regular session")
             if minute not in ordered:
                 ordered.append(minute)
         if not ordered:
@@ -198,20 +207,22 @@ class EpisodicPivotConfig(BaseModel):
 
     enabled: bool = True
     min_gap_pct: float = 10.0
-    min_opening_volume_ratio: float = 3.0
-    opening_volume_window_minutes: int = 20
+    min_opening_volume_ratio: float = Field(default=3.0, ge=0)
+    opening_volume_window_minutes: int = Field(default=20, gt=0, lt=390)
     ah_pm_mode: Literal["off", "proxy", "full"] = "off"
-    premarket_gate_source_mode: Literal["precomputed_preferred", "require_precomputed", "proxy_only"] = "precomputed_preferred"
+    premarket_gate_source_mode: Literal["precomputed_preferred", "require_precomputed", "proxy_only"] = (
+        "precomputed_preferred"
+    )
     orh_window_minutes: int = 5
     entry_ladder_minutes: list[int] = Field(default_factory=lambda: [1, 5, 60])
     stop_mode: Literal["running_lod", "running_lod_at_entry", "dminus1_open", "dminus1_low"] = "running_lod"
     stop_cap_mode: Literal["hard", "warn", "off"] = "hard"
-    atr_period: int = 14
-    adr_period: int = 21
-    max_stop_multiple: float = 1.0
+    atr_period: int = Field(default=14, ge=1)
+    adr_period: int = Field(default=21, ge=1)
+    max_stop_multiple: float = Field(default=1.0, gt=0)
     max_stop_multiple_hard: float = 1.5
     max_prior_runup_pct: float | None = 100.0
-    trailing_ma_days: int = 20
+    trailing_ma_days: int = Field(default=20, ge=2)
     trailing_switch_mode: Literal["ma_above_initial_stop"] = "ma_above_initial_stop"
     ma_exit_execution: Literal["next_open", "moc"] = "next_open"
     allow_scale_in: bool = False
@@ -222,8 +233,8 @@ class EpisodicPivotConfig(BaseModel):
         ordered: list[int] = []
         for item in value:
             minute = int(item)
-            if minute <= 0:
-                raise ValueError("entry_ladder_minutes values must be > 0")
+            if not 0 < minute < 390:
+                raise ValueError("Entry windows must be shorter than a regular session")
             if minute not in ordered:
                 ordered.append(minute)
         if not ordered:
@@ -265,12 +276,12 @@ class SetupsConfig(BaseModel):
 class ExecutionConfig(BaseModel):
     model_config = _FROZEN
 
-    initial_cash: float = 100_000.0
-    max_positions: int = 10
+    initial_cash: float = Field(default=100_000.0, gt=0)
+    max_positions: int = Field(default=10, ge=1)
     risk_per_trade: float = 0.01
-    commission_per_share: float = 0.005
-    min_commission: float = 1.0
-    slippage_bps: float = 5.0
+    commission_per_share: float = Field(default=0.005, ge=0)
+    min_commission: float = Field(default=1.0, ge=0)
+    slippage_bps: float = Field(default=5.0, ge=0, lt=10_000)
     leakage_guard: Literal["strict_t_plus_1"] = "strict_t_plus_1"
     order_session_scope: Literal["rth_only", "full"] = "rth_only"
     exit_session_scope: Literal["rth_only", "full"] = "rth_only"
@@ -279,7 +290,7 @@ class ExecutionConfig(BaseModel):
     long_only: bool = True
     force_flatten_on_end: bool = True
     allow_overnight: bool = True
-    max_holding_days: int | None = None
+    max_holding_days: int | None = Field(default=None, ge=1)
 
     @field_validator("risk_per_trade", "entry_margin_buffer_pct", "max_order_error_rate")
     @classmethod
@@ -298,7 +309,7 @@ class RunnerConfig(BaseModel):
     model_config = _FROZEN
 
     mode: Literal["auto", "docker", "dotnet"] = "auto"
-    docker_image: str = "quantconnect/lean:latest"
+    docker_image: str = "quantconnect/lean@sha256:2182941ca094ef61d843d2eecc997660eb99d2b3af0cf645d2ca20e62abb76f0"
     lean_repo_path: Path | None = None
     algorithm_file: str = "algorithm/QM_MVP.py"
     auto_convert_data: bool = True

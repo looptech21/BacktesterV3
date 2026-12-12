@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
+from pathlib import Path
 from typing import Any
 
 from backtester.config import RunConfig
@@ -26,5 +28,51 @@ def experiment_id(config: RunConfig) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
 
 
-def code_version() -> str:
-    return "backtester-v3.0.0"
+def execution_evidence(
+    repo_root: Path,
+    config: RunConfig,
+    tickers: list[str],
+    image: str | None,
+    data: dict[str, Any],
+    *,
+    source: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Bind the starting code fingerprint to the actual resolved data and engine."""
+    from backtester.engine.strategies import common_breakout, episodic_pivot
+
+    source = source or source_fingerprint(repo_root)
+    material = {
+        "experiment_id": experiment_id(config),
+        **source,
+        "data_sha256": hashlib.sha256(canonical_json(data).encode()).hexdigest(),
+        "image": image,
+        "algorithm": config.runner.algorithm_file,
+        "tickers": tickers,
+        "rules": {
+            name: module.RULE_VERSION
+            for name, module in (("common_breakout", common_breakout), ("episodic_pivot", episodic_pivot))
+            if getattr(config.setups, name).enabled
+        },
+    }
+    material["execution_id"] = hashlib.sha256(canonical_json(material).encode()).hexdigest()
+    return material
+
+
+def source_fingerprint(repo_root: Path) -> dict[str, Any]:
+    """Include edits invisible to the Git revision."""
+    root = repo_root.resolve()
+    code = hashlib.sha256()
+    for path in sorted((root / "src" / "backtester").rglob("*.py")):
+        code.update(path.relative_to(root).as_posix().encode())
+        code.update(hashlib.sha256(path.read_bytes()).digest())
+    try:
+        git = ["git", "-c", f"safe.directory={root.as_posix()}", "-C", str(root)]
+        revision = subprocess.check_output(
+            [*git, "rev-parse", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            text=True,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        revision = None
+    return {"revision": revision, "source_sha256": code.hexdigest()}
