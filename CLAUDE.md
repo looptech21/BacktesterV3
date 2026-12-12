@@ -1,6 +1,7 @@
 # CLAUDE.md
 
-This file documents how to work on BacktesterV3 from the coding agent workflow.
+Read [AGENTS.md](AGENTS.md) for shared setup, test commands and review priorities.
+This file maps the implementation.
 
 ## Project Overview
 
@@ -13,24 +14,6 @@ BacktesterV3 is a systematic backtesting platform with:
 Core strategies:
 - Common Breakout
 - Episodic Pivot
-
-## Commands
-
-```bash
-# install
-pip install -e ".[dev]"
-
-# run NiceGUI
-python -m backtester
-
-# lint
-ruff check src tests
-ruff format src tests
-
-# tests
-pytest
-pytest tests/gui/test_config_service.py -k yaml
-```
 
 ## Architecture
 
@@ -61,13 +44,11 @@ RunConfig
 - `src/backtester/experiment.py`
   - Stable SHA-256 experiment id from config (excluding runner/output/run_name).
 
-## GUI (Phase 2 + Phase 3)
+## GUI
 
-All 4 tabs are functional:
-- Configure: config editor, save/load, start single run
-- Sweep: dimension editor, combo counter, sequential sweep execution
-- Compare: sortable metrics table, trader score ranking, equity curve overlay, sweep group filter
-- Results: KPI cards, equity curve, trade list, stage timeline
+Design (`/`) combines single runs and parameter sweeps. Both `/configure`
+and `/sweep` open Design. Compare ranks runs and overlays equity curves.
+Results includes trades, setup decisions and scanner rejections.
 
 ### GUI module map
 
@@ -76,9 +57,9 @@ src/backtester/gui/
 - app.py                          # NiceGUI app shell, routing, nav, launch()
 - state.py                        # AppState + StateDB + JobState + RunSummary (incl sweep_group_id)
 - pages/
-  - configure_page.py             # config editor, save/load, start run
+  - design_page.py                # active scenario editor, preview and execution
+  - scenario_model.py             # scenario fields, validation and grid generation
   - results_page.py               # KPI cards, equity curve, trades, stage timeline
-  - sweep_page.py                 # dimension editor, combo counter, run sweep
   - compare_page.py               # ranked table, equity overlay, sweep group filter
 - components/
   - config_form.py                # curated form + YAML toggle editor
@@ -95,6 +76,7 @@ Persistence:
 - SQLite file: `outputs/gui_state.db`
 
 Tables:
+- `sweep_drafts` and `saved_scenarios` persist the scenario editor.
 - `saved_configs`:
   - named YAML configs
   - experiment id
@@ -131,8 +113,7 @@ Progress stages shown in UI:
 ## Default Config Behavior
 
 `ConfigService.build_default_config()`:
-- pre-fills `data.parquet_root` from frozen dataset roots under:
-  - `/mnt/Daten/Backtest_data/processed_splitadjusted_OHLCV_1m5m15m1h1d/bars/{5m,15m,1h,1d}`
+- discovers prepared timeframes through `backtester.paths.FROZEN_DATASET_ROOT`
   - default preference is `bars/5m` when available
 - period is detected from manifests/year files (fallback `2018-01-01` to `2025-12-31`)
 - baseline tickers: `AAPL, TSLA, NVDA`
@@ -172,7 +153,7 @@ pip install -e ".[dev]"
 
 ### Docker unavailable
 
-- Configure page shows a warning badge.
+- Design checks the Linux engine on page load. Reload after starting Docker.
 - In `runner.mode=auto`, runs can end as skipped when Docker is unavailable.
 
 ### No results in Results tab

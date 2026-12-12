@@ -1,0 +1,56 @@
+# BacktesterV3
+
+Use this guide for Codex and Claude work in this repository. The shared
+dataset runbook in `Docs/howto_preprocessed_dataset_integration_for_agents.md`
+describes the Linux data layout. Use the commands below for the local checkout.
+
+## Local checks
+
+Work from the repository root. Use Python 3.12 or 3.13 with a native virtual
+environment. The existing `venv/bin` belongs to Linux. Windows commands follow.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m ruff check src tests scripts
+.\.venv\Scripts\python.exe -m backtester
+```
+
+On Linux substitute `./venv/bin/python` or `./.venv/bin/python`. For a fresh
+environment run `python -m venv .venv`, then use its interpreter to run
+`-m pip install -e ".[dev]"`. Report failing checks separately from skipped
+checks. Keep lint cleanups scoped to the task.
+
+## Data and engine
+
+- Resolve paths through `src/backtester/paths.py`. Set `BACKTEST_DATA_ROOT`
+  before startup to change the parent of the prepared dataset and the
+  split events directory. Defaults include `D:\Backtest_data` and
+  `/mnt/Daten/Backtest_data`.
+- The prepared OHLCV dataset is already split-adjusted. Keep it read-only
+  with `split_adjustment_mode=none`. Check ticker coverage and unreadable
+  files before interpreting results.
+- For engine or data changes, run `python scripts/smoke_lean.py --prepare-only`
+  with the project interpreter to verify local conversion. Run
+  `python scripts/smoke_lean.py` for the Docker test before wider sweeps.
+  It uses AAPL, NVDA and TSLA for May 2024 at five-minute resolution.
+  Results go to `outputs/smoke`. A prepared config or a skipped stage
+  cannot establish successful LEAN execution.
+- Check all five stages, the raw fills, daily bars and precomputed data
+  counters. A short smoke run can legitimately produce no trades.
+  Record the image digest and time range when comparing runs.
+
+## Review priorities
+
+- For strategy changes verify that the daily scan uses only completed
+  prior sessions and that an order cannot fill on the signal bar.
+  Exercise session boundaries and both entry and exit settings.
+- For reporting changes reconcile fills, closed lots, open positions and
+  net PnL. Check the configured period against the first and last trade.
+  Current CAGR and Sharpe use the trade interval. Flag its effect on
+  comparisons and on the Trader Score before drawing conclusions.
+- For UI changes trace routes from `gui/app.py`. Design handles both single
+  runs and sweeps. Test saved configurations and historical runs without
+  overwriting the user's database. Use a temporary output root for checks.
+- Keep local permission settings, market data, environments and generated
+  run artifacts out of commits.
