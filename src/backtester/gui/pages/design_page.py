@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any, Callable, Literal
 from uuid import uuid4
@@ -116,6 +117,14 @@ def render_design_page(
 
     with ui.column().classes("w-full max-w-[1400px] mx-auto gap-4 p-4"):
         ui.label("Scenario Workbench").classes("text-3xl font-bold")
+        engine_status = ui.label("Checking Docker Linux engine...")
+
+        async def refresh_engine_status() -> None:
+            ready, message = await asyncio.to_thread(backtest_service.probe_docker)
+            engine_status.set_text(message)
+            engine_status.classes(remove="text-positive text-warning", add="text-positive" if ready else "text-warning")
+
+        ui.timer(0.1, refresh_engine_status, once=True)
         ui.label("One place to configure parameters, design sweeps, preview scenarios, and run.").classes(
             "text-slate-500"
         )

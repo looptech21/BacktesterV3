@@ -6,6 +6,7 @@ Simplified from BacktesterV2/engine_runner/docker_runner.py and runner_selector.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -29,8 +30,41 @@ class LeanResult:
     error: str | None = None
 
 
+def _docker_cli() -> str | None:
+    binary = shutil.which("docker")
+    if binary or os.name != "nt":
+        return binary
+    # A running terminal may still have its pre-installation PATH.
+    for variable, subdir in (("LOCALAPPDATA", "Programs/DockerDesktop"), ("ProgramFiles", "Docker/Docker")):
+        base = os.getenv(variable)
+        if base:
+            candidate = Path(base) / subdir / "resources/bin/docker.exe"
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+def docker_status() -> tuple[bool, str]:
+    binary = _docker_cli()
+    if not binary:
+        return False, "Docker CLI not found. Install Docker with a Linux engine."
+    try:
+        probe = subprocess.run(
+            [binary, "info", "--format", "{{.OSType}}"],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=8, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"Docker engine check failed: {exc}"
+    if probe.returncode:
+        reason = probe.stderr.strip().splitlines()
+        return False, "Docker engine unavailable. " + (reason[-1] if reason else "Start Docker.")
+    if probe.stdout.strip() != "linux":
+        return False, "LEAN requires Docker in Linux container mode."
+    return True, "Docker Linux engine ready"
+
+
 def is_docker_available() -> bool:
-    return shutil.which("docker") is not None
+    return docker_status()[0]
 
 
 def _launcher_probe_script() -> str:
@@ -88,12 +122,7 @@ _TIMEFRAME_DIRS = {"1m", "5m", "15m", "1h", "1d"}
 
 
 def _resolve_host_path(path: Path, repo_root: Path) -> Path:
-    target = Path(path)
-    if not target.is_absolute():
-        target = (repo_root / target).resolve()
-    else:
-        target = target.resolve()
-    return target
+    return (repo_root / path).resolve()
 
 
 def _dataset_mount_for_parquet_root(parquet_root: Path, repo_root: Path) -> tuple[Path, str]:
@@ -163,15 +192,17 @@ def run_lean_docker(
     dry_run: bool = False,
 ) -> LeanResult:
     """Execute LEAN via Docker."""
-    if not is_docker_available():
-        return LeanResult(
-            status="unavailable",
-            runner="docker",
-            returncode=-1,
-            log_path=None,
-            lean_config_path=None,
-            error="Docker binary not found. Install Docker or use runner.mode=dotnet.",
-        )
+    if not dry_run:
+        ready, message = docker_status()
+        if not ready:
+            return LeanResult(
+                status="unavailable",
+                runner="docker",
+                returncode=-1,
+                log_path=None,
+                lean_config_path=None,
+                error=message,
+            )
 
     lean_payload, prepared_dataset_root = _lean_runtime_config_payload(config, repo_root)
     lean_cfg_path = build_lean_config(
@@ -181,23 +212,6 @@ def run_lean_docker(
         repo_root,
         config_json_payload=lean_payload,
     )
-    lean_data_root = Path(config.data.lean_data_root).resolve()
-    lean_data_root.mkdir(parents=True, exist_ok=True)
-
-    script = _launcher_probe_script()
-    cmd = [
-        "docker", "run", "--rm",
-        "--entrypoint", "bash",
-        "-w", "/workspace",
-        "-e", "PYTHONPATH=/workspace/src:/workspace",
-        "-v", f"{repo_root.resolve()}:/workspace",
-        "-v", f"{prepared_dataset_root.resolve()}:/Lean/PreparedDataset",
-        "-v", f"{lean_data_root}:/Lean/HostData",
-        "-v", f"{run_dir.resolve()}:/Lean/Results",
-        config.runner.docker_image,
-        "-lc", script,
-    ]
-
     if dry_run:
         return LeanResult(
             status="dry_run",
@@ -207,7 +221,29 @@ def run_lean_docker(
             lean_config_path=lean_cfg_path,
         )
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    lean_data_root = Path(config.data.lean_data_root).resolve()
+    lean_data_root.mkdir(parents=True, exist_ok=True)
+
+    script = _launcher_probe_script()
+    binary = _docker_cli() or "docker"
+    env = os.environ.copy()
+    if os.name == "nt" and Path(binary).is_absolute():
+        # The Docker CLI locates its bundled credential helper through PATH.
+        env["PATH"] = str(Path(binary).parent) + os.pathsep + env.get("PATH", "")
+    cmd = [
+        binary, "run", "--rm",
+        "--entrypoint", "bash",
+        "-w", "/workspace",
+        "-e", "PYTHONPATH=/workspace/src:/workspace",
+        "-v", f"{repo_root.resolve()}:/workspace",
+        "-v", f"{prepared_dataset_root.resolve()}:/Lean/PreparedDataset:ro",
+        "-v", f"{lean_data_root}:/Lean/HostData",
+        "-v", f"{run_dir.resolve()}:/Lean/Results",
+        config.runner.docker_image,
+        "-lc", script,
+    ]
+
+    proc = subprocess.run(cmd, env=env, capture_output=True, encoding="utf-8", errors="replace", check=False)
     log_path = run_dir / "lean_runner.log"
     log_path.write_text(proc.stdout + "\n" + proc.stderr, encoding="utf-8")
     error_text = None
@@ -254,7 +290,7 @@ def run_lean(
                 returncode=-1,
                 log_path=None,
                 lean_config_path=None,
-                error="No LEAN runner available. Install Docker.",
+                error=result.error,
             )
         # Preserve actual Docker execution failures as errors.
         return result

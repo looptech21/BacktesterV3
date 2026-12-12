@@ -399,6 +399,12 @@ def convert_parquet_to_lean(
             + (f" (samples: {sample_text})" if sample_text else "")
         )
 
+    if total_converted == 0 and total_skipped == 0:
+        raise ValueError(
+            "no LEAN bars matched the selected symbols, dates and session. "
+            "Check data.parquet_root, universe and period."
+        )
+
     return ConversionReport(
         converted_files=total_converted,
         skipped_files=total_skipped,

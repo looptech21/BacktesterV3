@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from backtester.analysis.setup_decisions import load_or_build_setup_decision_artifacts
 from backtester.config import RunConfig
-from backtester.engine.lean_runner import is_docker_available
+from backtester.engine.lean_runner import docker_status
 from backtester.engine.runner import RunResult, run_pipeline
 from backtester.gui.state import AppState, JobState, RunSummary
 from backtester.io_utils import read_json
@@ -25,9 +25,7 @@ class BacktestService:
         self.state = state
 
     def probe_docker(self) -> tuple[bool, str]:
-        if is_docker_available():
-            return True, "Docker detected"
-        return False, "Docker not detected (runs may be skipped in auto mode)"
+        return docker_status()
 
     def start_run(self, config: RunConfig) -> str:
         if self.state.has_running_job():

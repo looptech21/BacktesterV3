@@ -167,7 +167,11 @@ def _stage_lean(
         result = run_lean(config, run_dir, exp_id, repo_root, dry_run=dry_run)
         duration = int((perf_counter() - t0) * 1000)
 
-        if result.status in ("ok", "dry_run"):
+        if result.status == "dry_run":
+            return StageResult(
+                stage="lean", status="skipped", duration_ms=duration, detail={"reason": "dry_run"}
+            ), result
+        if result.status == "ok":
             return StageResult(
                 stage="lean",
                 status="ok",

@@ -47,6 +47,21 @@ def _default_cfg(tmp_path: Path, parquet_root: Path, split_mode: str = "none") -
     )
 
 
+def test_rejects_year_file_without_any_bars_in_period(tmp_path: Path) -> None:
+    root = tmp_path / "bars" / "5m"
+    _write_symbol_year_file(root, "TSLA", 2020, [{
+        "symbol": "TSLA",
+        "ts_utc": "2020-01-02T14:30:00Z",
+        "open": 100.0,
+        "high": 101.0,
+        "low": 99.0,
+        "close": 100.5,
+        "volume": 100,
+    }])
+    with pytest.raises(ValueError, match="no LEAN bars"):
+        convert_parquet_to_lean(_default_cfg(tmp_path, root))
+
+
 def test_convert_parquet_to_lean_split_signature_behavior_symbol_year(tmp_path: Path) -> None:
     parquet_root = tmp_path / "bars_5m"
     _write_symbol_year_file(
