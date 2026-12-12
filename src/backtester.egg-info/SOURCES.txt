@@ -5,6 +5,7 @@ src/backtester/config.py
 src/backtester/experiment.py
 src/backtester/io_utils.py
 src/backtester/models.py
+src/backtester/paths.py
 src/backtester.egg-info/PKG-INFO
 src/backtester.egg-info/SOURCES.txt
 src/backtester.egg-info/dependency_links.txt
@@ -45,6 +46,7 @@ src/backtester/gui/pages/compare_page.py
 src/backtester/gui/pages/configure_page.py
 src/backtester/gui/pages/design_page.py
 src/backtester/gui/pages/results_page.py
+src/backtester/gui/pages/scenario_model.py
 src/backtester/gui/pages/sweep_page.py
 src/backtester/gui/services/__init__.py
 src/backtester/gui/services/backtest_service.py
@@ -56,3 +58,4 @@ src/backtester/sweep/__init__.py
 src/backtester/sweep/grid.py
 tests/test_comparison.py
 tests/test_config_split_adjustments.py
+tests/test_host_paths.py

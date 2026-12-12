@@ -17,7 +17,6 @@ from typing import Any, Literal
 
 import pandas as pd
 
-from backtester.config import is_frozen_dataset_path
 from backtester.engine.split_adjustments import (
     SplitAdjustmentError,
     apply_backward_split_adjustments,
@@ -27,6 +26,7 @@ from backtester.engine.split_adjustments import (
     split_events_digest,
     symbol_split_digest,
 )
+from backtester.paths import SPLIT_EVENTS_FILE, is_frozen_dataset_path
 
 CONVERTER_SIGNATURE_VERSION = "split-aware-v3"
 SourceLayout = Literal["symbol_year"]
@@ -47,9 +47,7 @@ class ConversionConfig:
     source_layout: SourceLayout = "symbol_year"
     lean_feed_scope: LeanFeedScope = "full"
     split_adjustment_mode: str = "none"
-    split_events_file: Path = Path(
-        "/mnt/Daten/Backtest_data/Stock_splits_corporate_actions/hf_defeatbeta_stock_split_events_2026-02-16.parquet"
-    )
+    split_events_file: Path = SPLIT_EVENTS_FILE
     split_adjust_volume: bool = True
 
 

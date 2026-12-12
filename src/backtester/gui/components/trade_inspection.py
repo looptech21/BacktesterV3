@@ -17,6 +17,7 @@ from backtester.gui.components.lightweight_chart import (
 )
 from backtester.gui.services.config_service import DATASET_PARQUET_BASE, TIMEFRAME_ORDER
 from backtester.gui.services.market_data_service import MarketDataService
+from backtester.paths import host_path
 
 DAILY_DEFAULT = "1d"
 EXECUTION_DEFAULT = "5m"
@@ -569,7 +570,7 @@ def _run_parquet_root(run_config: dict[str, Any]) -> Path | None:
         root = (run_config.get("data") or {}).get("parquet_root")
         if not root:
             return None
-        return Path(str(root))
+        return host_path(root)
     except Exception:
         return None
 
@@ -582,7 +583,7 @@ def _run_split_adjustment_params(
 
     mode = str(data.get("split_adjustment_mode") or "none")
     split_events_raw = data.get("split_events_file")
-    split_events_file = Path(str(split_events_raw)) if split_events_raw else None
+    split_events_file = host_path(split_events_raw) if split_events_raw else None
     split_adjust_volume = bool(data.get("split_adjust_volume", True))
     timezone = str(data.get("timezone") or "America/New_York")
 

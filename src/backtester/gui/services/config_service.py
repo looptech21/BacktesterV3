@@ -15,9 +15,9 @@ import yaml
 from backtester.config import RunConfig
 from backtester.experiment import experiment_id
 from backtester.gui.state import AppState
+from backtester.paths import FROZEN_DATASET_ROOT
 
-DATASET_ROOT = Path("/mnt/Daten/Backtest_data/processed_splitadjusted_OHLCV_1m5m15m1h1d")
-DATASET_PARQUET_BASE = DATASET_ROOT / "bars"
+DATASET_PARQUET_BASE = FROZEN_DATASET_ROOT / "bars"
 DEFAULT_PARQUET_ROOT = DATASET_PARQUET_BASE / "5m"
 DEFAULT_PERIOD_START = date(2018, 1, 1)
 DEFAULT_PERIOD_END = date(2025, 12, 31)
@@ -39,7 +39,7 @@ class ConfigService:
                     continue
                 if timeframe_dir.name not in TIMEFRAME_ORDER:
                     continue
-                if list(timeframe_dir.glob("symbol=*/year=*.parquet")):
+                if next(timeframe_dir.glob("symbol=*/year=*.parquet"), None) is not None:
                     roots.append(timeframe_dir.resolve())
         if DEFAULT_PARQUET_ROOT.exists() and DEFAULT_PARQUET_ROOT.resolve() not in roots:
             roots.append(DEFAULT_PARQUET_ROOT.resolve())

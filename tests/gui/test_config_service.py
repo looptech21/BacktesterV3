@@ -130,7 +130,7 @@ def test_lean_data_root_namespaced_by_timeframe(tmp_path):
     source_root = Path("/tmp/data/bars/15m")
     lean_root = service.lean_data_root_for_parquet_root(source_root)
 
-    assert str(lean_root).endswith("outputs/lean_data/timeframe_15m")
+    assert lean_root == tmp_path / "outputs" / "lean_data" / "timeframe_15m"
 
 
 def test_available_months_for_parquet_root_builds_real_month_index_and_cache(tmp_path):

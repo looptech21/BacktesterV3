@@ -16,26 +16,15 @@ from __future__ import annotations
 
 from datetime import date
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from backtester.paths import FROZEN_DATASET_ROOT, SPLIT_EVENTS_FILE, host_path, is_frozen_dataset_path
 
 _FROZEN = ConfigDict(frozen=True)
-FROZEN_DATASET_ROOT = Path("/mnt/Daten/Backtest_data/processed_splitadjusted_OHLCV_1m5m15m1h1d")
-
-
-def _resolve_no_fail(path: Path) -> Path:
-    try:
-        return path.resolve()
-    except OSError:
-        return path
-
-
-def is_frozen_dataset_path(path: Path | str) -> bool:
-    target = _resolve_no_fail(Path(path))
-    frozen = _resolve_no_fail(FROZEN_DATASET_ROOT)
-    return target == frozen or frozen in target.parents
+HostPath = Annotated[Path, AfterValidator(host_path)]
 
 
 def discover_symbol_year_tickers(
@@ -77,9 +66,9 @@ def discover_symbol_year_tickers(
 class DataConfig(BaseModel):
     model_config = _FROZEN
 
-    parquet_root: Path
-    lean_data_root: Path = Path("outputs/lean_data")
-    cache_root: Path = Path("outputs/cache")
+    parquet_root: HostPath
+    lean_data_root: HostPath = Path("outputs/lean_data")
+    cache_root: HostPath = Path("outputs/cache")
     timezone: str = "America/New_York"
     rth_start: str = "09:30"
     rth_end: str = "16:00"
@@ -87,9 +76,7 @@ class DataConfig(BaseModel):
     source_layout: Literal["symbol_year"] = "symbol_year"
     lean_feed_scope: Literal["full", "rth"] = "full"
     split_adjustment_mode: Literal["none", "splits_backward"] = "none"
-    split_events_file: Path = Path(
-        "/mnt/Daten/Backtest_data/Stock_splits_corporate_actions/hf_defeatbeta_stock_split_events_2026-02-16.parquet"
-    )
+    split_events_file: HostPath = SPLIT_EVENTS_FILE
     split_adjust_volume: bool = True
 
 
@@ -126,7 +113,7 @@ class UniverseConfig(BaseModel):
 
     mode: Literal["custom_list", "all"] = "custom_list"
     tickers: list[str] = Field(default_factory=list)
-    tickers_csv: Path | None = None
+    tickers_csv: HostPath | None = None
     filters: UniverseFiltersConfig = Field(default_factory=UniverseFiltersConfig)
 
     @field_validator("tickers")
@@ -326,7 +313,7 @@ class RunnerConfig(BaseModel):
 class OutputConfig(BaseModel):
     model_config = _FROZEN
 
-    dir: Path = Path("outputs")
+    dir: HostPath = Path("outputs")
     generate_charts: bool = True
     generate_html_report: bool = True
 

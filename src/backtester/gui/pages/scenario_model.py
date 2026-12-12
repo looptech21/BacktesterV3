@@ -13,6 +13,7 @@ from typing import Any, Literal, Union, get_args, get_origin
 from pydantic import BaseModel
 
 from backtester.config import RunConfig
+from backtester.paths import host_path
 
 MAX_COMBOS = 200
 WARN_COMBOS = 50
@@ -429,7 +430,7 @@ def _denormalize_option_payload(value: Any) -> Any:
     if isinstance(value, dict):
         kind = value.get("__type__")
         if kind == "path":
-            return Path(str(value.get("value") or ""))
+            return host_path(str(value.get("value") or ""))
         if kind == "date":
             return str(value.get("value") or "")
     return value

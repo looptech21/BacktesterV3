@@ -11,6 +11,7 @@ Requires-Dist: pyyaml>=6.0
 Requires-Dist: plotly<7,>=6.0
 Requires-Dist: nicegui<3,>=2.0
 Requires-Dist: jinja2>=3.1
+Requires-Dist: tzdata; sys_platform == "win32"
 Provides-Extra: dev
 Requires-Dist: pytest>=8.2; extra == "dev"
 Requires-Dist: ruff>=0.6; extra == "dev"

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from backtester.config import RunConfig
+from backtester.paths import host_path
 
 JobStatus = Literal["queued", "running", "ok", "error", "skipped"]
 
@@ -47,7 +48,7 @@ class RunSummary:
             run_name=str(row["run_name"]),
             experiment_id=str(row["experiment_id"]),
             status=str(row["status"]),
-            run_dir=str(row["run_dir"]),
+            run_dir=str(host_path(row["run_dir"])),
             created_at=str(row["created_at"]),
             finished_at=row["finished_at"],
             metrics=json.loads(row["metrics_json"] or "{}"),

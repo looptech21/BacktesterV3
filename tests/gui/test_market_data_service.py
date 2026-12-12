@@ -6,6 +6,7 @@ import pandas as pd
 import pytest
 
 from backtester.gui.services.market_data_service import MarketDataService
+from backtester.paths import FROZEN_DATASET_ROOT
 
 
 def _write_year(path, rows):
@@ -257,7 +258,7 @@ def test_market_data_service_applies_split_adjustment_with_end_date_horizon(tmp_
 
 
 def test_market_data_service_ignores_split_adjustment_for_frozen_roots(tmp_path, monkeypatch):
-    base = tmp_path / "bars"
+    base = tmp_path / FROZEN_DATASET_ROOT.name / "bars"
     _write_year(
         base / "5m" / "symbol=TSLA" / "year=2024.parquet",
         [
@@ -277,7 +278,6 @@ def test_market_data_service_ignores_split_adjustment_for_frozen_roots(tmp_path,
         ],
     )
 
-    monkeypatch.setattr("backtester.gui.services.market_data_service.is_frozen_dataset_path", lambda _: True)
     service = MarketDataService(parquet_base=base)
     service.configure_split_adjustment(
         mode="splits_backward",
@@ -290,6 +290,13 @@ def test_market_data_service_ignores_split_adjustment_for_frozen_roots(tmp_path,
     warnings = service.pop_runtime_warnings()
     assert any("already split-adjusted" in item for item in warnings)
 
+    # A frozen source can also be selected after configuring a raw source.
+    service.set_parquet_base(tmp_path / "raw")
+    service.configure_split_adjustment(
+        mode="splits_backward", split_events_file=tmp_path / "new_events.csv", adjust_volume=True, end_date=None
+    )
+    service.set_parquet_base(base)
+    monkeypatch.setattr(service, "_load_split_events_for_runtime", lambda _: pytest.fail("double split adjustment"))
     bars = service.load_bars(
         symbol="TSLA",
         session="full",

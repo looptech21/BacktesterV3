@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pandas as pd
 
-from backtester.config import is_frozen_dataset_path
 from backtester.engine.split_adjustments import apply_backward_split_adjustments, load_split_events
 from backtester.gui.services.config_service import DATASET_PARQUET_BASE, TIMEFRAME_ORDER
+from backtester.paths import is_frozen_dataset_path
 
 NY_TZ = "America/New_York"
 BAR_COLUMNS = ["ts", "open", "high", "low", "close", "volume"]
@@ -72,7 +72,6 @@ class MarketDataService:
 
         if normalized_mode == "splits_backward":
             if is_frozen_dataset_path(self.parquet_base):
-                normalized_mode = "none"
                 self._warn(
                     "Split adjustment request ignored for frozen dataset root; bars are already split-adjusted."
                 )
@@ -109,7 +108,7 @@ class MarketDataService:
                 timeframe = timeframe_dir.name
                 if timeframe not in TIMEFRAME_ORDER:
                     continue
-                if list(timeframe_dir.glob("symbol=*/year=*.parquet")):
+                if next(timeframe_dir.glob("symbol=*/year=*.parquet"), None) is not None:
                     timeframes.append(timeframe)
 
         ordered = sorted(set(timeframes), key=lambda tf: TIMEFRAME_ORDER.get(tf, 99))
@@ -202,7 +201,10 @@ class MarketDataService:
         frame = frame.sort_values("ts")
         frame = frame.drop_duplicates(subset=["ts"], keep="last")
 
-        if self._split_mode == "splits_backward":
+        # The source selector can change after the run settings were loaded.
+        if self._split_mode == "splits_backward" and is_frozen_dataset_path(root):
+            self._warn("Split adjustment request ignored for frozen dataset root; bars are already split-adjusted.")
+        elif self._split_mode == "splits_backward":
             split_events = self._load_split_events_for_runtime(symbol_upper)
             if split_events:
                 frame["_symbol"] = symbol_upper
