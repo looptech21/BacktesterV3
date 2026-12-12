@@ -1,7 +1,9 @@
 # CLAUDE.md
 
-Read [AGENTS.md](AGENTS.md) for shared setup, test commands and review priorities.
-This file maps the implementation.
+@AGENTS.md
+
+This file maps the implementation. Shared setup and review instructions
+live in the imported project guide.
 
 ## Project Overview
 
@@ -115,7 +117,8 @@ Progress stages shown in UI:
 `ConfigService.build_default_config()`:
 - discovers prepared timeframes through `backtester.paths.FROZEN_DATASET_ROOT`
   - default preference is `bars/5m` when available
-- period is detected from manifests/year files (fallback `2018-01-01` to `2025-12-31`)
+- period detection caps the eligibility year at the build horizon when present.
+  Verify actual symbol coverage separately, especially with saved configurations.
 - baseline tickers: `AAPL, TSLA, NVDA`
 - data defaults include:
   - `source_layout=symbol_year`
@@ -135,21 +138,16 @@ Resulting LEAN config path:
 
 ## Run Artifacts
 
-Each pipeline run writes under `output.dir`:
-- `run_config.json`
-- `run_manifest.json`
-- `metrics_summary.json`
-- `trades.json`
-- `lean_runner.log` (if LEAN attempted)
+Start with `run_config.json` and `run_manifest.json` in the run directory.
+An early error or skip may leave no trades or metrics. For completed runs
+compare `lean_fills_raw.json`, `trades.json` and `metrics_summary.json`.
+Inspect `lean_runner.log` and `lean_runtime_debug.json` for execution evidence.
 
 ## Troubleshooting
 
 ### NiceGUI or Pydantic import errors
 
-Install deps first:
-```bash
-pip install -e ".[dev]"
-```
+Check the active project interpreter and its dependencies as described in AGENTS.md.
 
 ### Docker unavailable
 
@@ -181,6 +179,7 @@ pip install -e ".[dev]"
 ## Comparison & Trader Score
 
 `src/backtester/analysis/comparison.py`:
-- `compute_trader_score(metrics)` — weighted composite (PF 30%, win rate 20%, Sharpe 25%, drawdown 15%, trade count 10%)
+- `compute_trader_score(metrics)` combines differently scaled inputs. Its
+  coefficients do not imply percentage contributions. Sharpe has no upper cap.
 - `rank_runs(runs)` — sorted by score descending
 - Used by Compare page for table sorting and default equity overlay selection

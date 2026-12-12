@@ -4,6 +4,27 @@ Use this guide for Codex and Claude work in this repository. The shared
 dataset runbook in `Docs/howto_preprocessed_dataset_integration_for_agents.md`
 describes the Linux data layout. Use the commands below for the local checkout.
 
+## Who does what
+
+The implementing assistant owns the change and its tests. Use project
+subagents only when the user requests delegation. Pick the smallest
+relevant set from the [role guide](Docs/subagents.md). Pass the question,
+inputs, scope of any edits and expected evidence. Avoid overlapping edits.
+Subagents do not delegate. An analysis request leaves files unchanged.
+
+- `backtest-architect` plans cross-module changes without editing.
+- `market-data-engineer` handles source coverage, splits and conversion.
+- `strategy-specialist` maps strategy rules to decisions and order intents.
+- `lean-engineer` handles order execution, fills, lots and fees.
+- `quant-analyst` handles metrics, ranking and sweep evaluation.
+
+For an explicitly requested independent review, give `backtest-auditor`
+the claim, diff or run directory and available test output. It follows
+[the review procedure](Docs/backtest_review.md) without editing. Keep
+review separate from implementation. If a profile is unavailable, say so.
+Label any fallback review by the implementer as a self-review.
+Always state which checks were actually performed.
+
 ## Local checks
 
 Work from the repository root. Use Python 3.12 or 3.13 with a native virtual
@@ -39,14 +60,19 @@ checks. Keep lint cleanups scoped to the task.
   Results go to `outputs/smoke`. A prepared config or a skipped stage
   cannot establish successful LEAN execution.
 - Check all five stages, the raw fills, daily bars and precomputed data
-  counters. A short smoke run can legitimately produce no trades.
-  Record the image digest and time range when comparing runs.
+  counters. A zero-fill smoke run can demonstrate data ingestion only.
+  For matching or cost changes, additionally check a run with partial exits
+  using `python -I -B scripts/check_run_fees.py <run_dir>` and a synthetic
+  split exit. Record the image digest, code revision, data horizon and
+  time range when comparing runs. The experiment ID omits the image and code.
 
 ## Review priorities
 
 - For strategy changes verify that the daily scan uses only completed
   prior sessions and that an order cannot fill on the signal bar.
-  Exercise session boundaries and both entry and exit settings.
+  Exercise session boundaries and both entry and exit settings. Check
+  when universe eligibility becomes known. A same-year filter needs
+  evidence that later data cannot change an earlier decision.
 - For reporting changes reconcile fills, closed lots, open positions and
   net PnL. Check the configured period against the first and last trade.
   Current CAGR and Sharpe use the trade interval. Flag its effect on
