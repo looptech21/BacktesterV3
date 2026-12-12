@@ -244,6 +244,16 @@ class ConfigService:
         if dataset_root is None:
             return None
 
+        # A symbol can be eligible for a year even when the build ends mid-year.
+        horizon = None
+        build_manifest_path = dataset_root / "manifests" / "build_manifest.json"
+        if build_manifest_path.exists():
+            try:
+                build = json.loads(build_manifest_path.read_text(encoding="utf-8"))
+                horizon = date.fromisoformat(str(build.get("split_horizon_end_date") or ""))
+            except (OSError, ValueError, AttributeError):
+                pass
+
         eligibility_path = dataset_root / "manifests" / "universe" / "eligibility_summary.json"
         if eligibility_path.exists():
             try:
@@ -257,21 +267,15 @@ class ConfigService:
                 if start_text and years:
                     start_day = date.fromisoformat(start_text)
                     end_day = date(max(years), 12, 31)
+                    if horizon:
+                        end_day = min(end_day, horizon)
                     if end_day >= start_day:
                         return start_day, end_day
             except Exception:
                 pass
 
-        build_manifest_path = dataset_root / "manifests" / "build_manifest.json"
-        if build_manifest_path.exists():
-            try:
-                payload = json.loads(build_manifest_path.read_text(encoding="utf-8"))
-                horizon = str(payload.get("split_horizon_end_date") or "")
-                if horizon:
-                    end_day = date.fromisoformat(horizon)
-                    return DEFAULT_PERIOD_START, end_day
-            except Exception:
-                pass
+        if horizon and horizon >= DEFAULT_PERIOD_START:
+            return DEFAULT_PERIOD_START, horizon
 
         return None
 

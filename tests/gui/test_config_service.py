@@ -93,6 +93,28 @@ def test_detect_period_for_parquet_root_uses_manifest_summary(tmp_path):
     assert period == (date(2018, 1, 1), date(2025, 12, 31))
 
 
+def test_manifest_horizon_caps_defaults_and_month_index(tmp_path, monkeypatch):
+    dataset = tmp_path / "dataset"
+    bars = dataset / "bars/5m"
+    _write_symbol_year(bars, symbol="AAPL", year=2025)
+    monkeypatch.setattr(config_service_module, "DEFAULT_PARQUET_ROOT", bars)
+    monkeypatch.setattr(config_service_module, "DATASET_PARQUET_BASE", bars.parent)
+    manifests = dataset / "manifests"
+    (manifests / "universe").mkdir(parents=True)
+    (manifests / "universe/eligibility_summary.json").write_text(
+        json.dumps({"start_date": "2020-01-01", "per_year": [{"year": 2025}]}), encoding="utf-8"
+    )
+    service = ConfigService(init_app_state(tmp_path / "outputs"))
+    assert service.available_months_for_parquet_root(bars)[-1] == "2025-12"
+    (manifests / "build_manifest.json").write_text(
+        json.dumps({"split_horizon_end_date": "2025-07-31"}), encoding="utf-8"
+    )
+    config = service.build_default_config()
+    assert config.period.start_date == date(2020, 1, 1)
+    assert config.period.end_date == date(2025, 7, 31)
+    assert service.available_months_for_parquet_root(bars)[-1] == "2025-07"
+
+
 def test_detect_period_for_parquet_root_falls_back_to_year_files(tmp_path):
     bars_root = tmp_path / "dataset" / "bars" / "15m"
     _write_symbol_year(bars_root, symbol="AAPL", year=2019)

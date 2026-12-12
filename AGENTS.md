@@ -29,7 +29,9 @@ checks. Keep lint cleanups scoped to the task.
   `/mnt/Daten/Backtest_data`.
 - The prepared OHLCV dataset is already split-adjusted. Keep it read-only
   with `split_adjustment_mode=none`. Check ticker coverage and unreadable
-  files before interpreting results.
+  files before interpreting results. Compare the build horizon and last
+  real bar against the run end date. An eligibility year can be partial.
+  Flag fills after the last available price.
 - For engine or data changes, run `python scripts/smoke_lean.py --prepare-only`
   with the project interpreter to verify local conversion. Run
   `python scripts/smoke_lean.py` for the Docker test before wider sweeps.
