@@ -191,3 +191,18 @@ def test_consecutive_bars_still_missing_regular_open_and_close(tmp_path):
     quality = converter.convert_parquet_to_lean(cfg).quality
     assert quality["warnings"]
     assert quality["symbols"]["QBTS"]["incomplete_regular_sessions"] == ["2025-07-15"]
+    assert quality["symbols"]["QBTS"]["missing_regular_minutes"] == 388
+
+
+def test_missing_minutes_cover_half_day_and_whole_session_but_not_holiday(tmp_path):
+    cfg = replace(_config(tmp_path, "1m", date(2025, 7, 2)), end_date=date(2025, 7, 7))
+    _source(
+        cfg,
+        datetime(2025, 7, 3, 13, 30, tzinfo=UTC),
+        datetime(2025, 7, 3, 16, 59, tzinfo=UTC),
+        datetime(2025, 7, 7, 13, 30, tzinfo=UTC),
+    )
+    stats = converter.convert_parquet_to_lean(cfg).quality["symbols"]["QBTS"]
+    assert stats["missing_regular_minutes_by_day"] == {"2025-07-02": 390, "2025-07-03": 208, "2025-07-07": 389}
+    assert stats["missing_regular_minutes"] == 987
+    assert stats["regular_hours_gaps"] == 1

@@ -21,6 +21,8 @@ from backtester.analysis.sessions import regular_close_minute
 from backtester.engine.split_adjustments import load_split_events
 from backtester.paths import DATA_ROOT, SPLIT_EVENTS_FILE, is_frozen_dataset_path
 
+RAW_MINUTES = DATA_ROOT / "OHLCV-1m_from_2015" / "data"
+
 
 def sha256_file(path: Path) -> str:
     with path.open("rb") as source:
@@ -50,31 +52,19 @@ def _read_month(source: Path, selected: list[str], start: date, end: date) -> pd
     return frame.loc[frame.session_date.between(start, end)]
 
 
-def prepare_selected_minutes(
-    *,
-    symbols: list[str],
-    start: date,
-    end: date,
-    output: Path,
-    raw_root: Path = DATA_ROOT / "OHLCV-1m_from_2015" / "data",
-    split_events_file: Path = SPLIT_EVENTS_FILE,
-    rth_only: bool = False,
-) -> dict:
-    """Extract only the selected symbols. Refuse periods spanning known splits."""
+def selected_symbols(symbols: list[str], start: date, end: date) -> list[str]:
     selected = sorted({symbol.strip().upper() for symbol in symbols})
     if not selected or not all(re.fullmatch(r"[A-Z0-9][A-Z0-9.-]*", symbol) for symbol in selected):
         raise ValueError("Specify a fixed list of stock symbols")
     if end < start:
         raise ValueError("End date precedes start date")
-    if output.exists():
-        raise FileExistsError(output)
-    if output.resolve().is_relative_to(raw_root.resolve()) or is_frozen_dataset_path(output):
-        raise ValueError("Output must be separate from market data")
+    return selected
 
-    events = load_split_events(split_events_file, tickers=set(selected), end_date=end)
-    for symbol, splits in events.items():
-        if any(event.ex_date >= start for event in splits):
-            raise ValueError(f"Known split in raw period for {symbol}. Choose a split-free interval.")
+
+def read_selected_minutes(
+    selected: list[str], start: date, end: date, raw_root: Path = RAW_MINUTES
+) -> tuple[pd.DataFrame, list[dict]]:
+    """Keep conflicting rows for review before applying any extraction policy."""
     sources = [raw_root / f"ohlcv_{month}.parquet" for month in pd.period_range(start, end, freq="M")]
     for source in sources:
         if not source.is_file():
@@ -95,6 +85,31 @@ def prepare_selected_minutes(
         raise ValueError("No raw minute bars for the selected symbols and period")
 
     data = pd.concat(frames, ignore_index=True).sort_values(["symbol", "ts_utc"])
+    return data, inputs
+
+
+def prepare_selected_minutes(
+    *,
+    symbols: list[str],
+    start: date,
+    end: date,
+    output: Path,
+    raw_root: Path = RAW_MINUTES,
+    split_events_file: Path = SPLIT_EVENTS_FILE,
+    rth_only: bool = False,
+) -> dict:
+    """Extract only the selected symbols. Refuse periods spanning known splits."""
+    selected = selected_symbols(symbols, start, end)
+    if output.exists():
+        raise FileExistsError(output)
+    if output.resolve().is_relative_to(raw_root.resolve()) or is_frozen_dataset_path(output):
+        raise ValueError("Output must be separate from market data")
+
+    events = load_split_events(split_events_file, tickers=set(selected), end_date=end)
+    for symbol, splits in events.items():
+        if any(event.ex_date >= start for event in splits):
+            raise ValueError(f"Known split in raw period for {symbol}. Choose a split-free interval.")
+    data, inputs = read_selected_minutes(selected, start, end, raw_root)
     keys = ["symbol", "ts_utc"]
     excluded = []
     if rth_only:

@@ -295,6 +295,9 @@ def _prepare_frame(
     stats["regular_hours_rows"] += int(regular.sum())
     # Consecutive gaps cannot reveal a missing open, close or whole regular session.
     regular_days = df.loc[regular, "trading_day"]
+    if minutes == 1:
+        # Count by day so rows outside the exchange calendar cannot mask a missing session.
+        stats.setdefault("_regular_counts", {}).update(regular_days.value_counts().to_dict())
     opens = set(regular_days[start_minute.loc[regular_days.index] == opening])
     closes = set(regular_days[end_minute.loc[regular_days.index] == closing.loc[regular_days.index]])
     for day in df.trading_day.unique():
@@ -399,8 +402,24 @@ def _quality_report(cfg: ConversionConfig, symbols: set[str], files: list[Path],
 
 
 def _check_coverage(cfg: ConversionConfig, quality: dict) -> None:
-    expected = [day.isoformat() for day in us_equity_sessions(cfg.start_date, cfg.end_date)]
+    sessions = us_equity_sessions(cfg.start_date, cfg.end_date)
+    expected = [day.isoformat() for day in sessions]
+    opening, closing = _minute(cfg.rth_start), _minute(cfg.rth_end)
     for symbol, stats in quality["symbols"].items():
+        if quality["source_minutes"] == 1:
+            counts = stats.pop("_regular_counts", {})
+            missing = {}
+            for day in sessions:
+                scheduled = max(0, min(regular_close_minute(day), closing) - opening)
+                absent = scheduled - counts.get(day, 0)
+                if absent:
+                    missing[day.isoformat()] = absent
+            stats["missing_regular_minutes_by_day"] = missing
+            stats["missing_regular_minutes"] = sum(missing.values())
+            if missing:
+                quality["warnings"].append(
+                    f"{symbol}: {sum(missing.values())} missing scheduled minutes across {len(missing)} sessions"
+                )
         days = stats["session_dates"]
         stats["sessions"] = len(days)
         stats["missing_sessions"] = sorted(set(expected) - set(days))
