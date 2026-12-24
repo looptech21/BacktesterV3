@@ -78,6 +78,8 @@ class DataConfig(BaseModel):
     split_adjustment_mode: Literal["none", "splits_backward"] = "none"
     split_events_file: HostPath = SPLIT_EVENTS_FILE
     split_adjust_volume: bool = True
+    quality_mode: Literal["diagnostic", "acceptance"] = "diagnostic"
+    halts_file: HostPath | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -133,6 +135,7 @@ class PeriodConfig(BaseModel):
 
     start_date: date
     end_date: date
+    warmup: bool = False
 
     @model_validator(mode="after")
     def validate_range(self) -> PeriodConfig:
@@ -347,6 +350,10 @@ class RunConfig(BaseModel):
     execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
     runner: RunnerConfig = Field(default_factory=RunnerConfig)
     output: OutputConfig = Field(default_factory=OutputConfig)
+
+    @property
+    def use_warmup(self) -> bool:
+        return self.period.warmup or self.data.quality_mode == "acceptance"
 
     @model_validator(mode="after")
     def validate_split_mode_for_frozen_dataset(self) -> RunConfig:

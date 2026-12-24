@@ -277,6 +277,7 @@ class BacktestService:
 
         return {
             "manifest": manifest,
+            "data_quality": self._read_json_if_exists(run_dir / "data_quality.json", default={}),
             "fills": self._read_json_if_exists(run_dir / "lean_fills_normalized.json", default=[]),
             "open_lots": self._read_json_if_exists(run_dir / "open_lots.json", default=[]),
             "metrics": metrics,

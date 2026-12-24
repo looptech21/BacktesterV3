@@ -1,5 +1,7 @@
 # Sanierung und Validierung von BacktesterV3
 
+Fortsetzung vom 24. Dezember 2026 · [Datenprüfung, Strategievorlauf und Pilot auf festen Aktienlisten](Datenpruefung-2026-12-24.md)
+
 Stand 12. Dezember 2026 · [Umsetzungsplan](Umsetzungsplan.md) · [Regelblätter](Strategieregeln-v3.md) · [Ausgangsbefunde](Audit-2026-12-12/README.md)
 
 **Entscheidung nach M2.** Die bestehende Architektur bleibt. LEAN, die gemeinsame Pipeline für Einzel- und Gruppenläufe und SQLite konnten die technischen Referenzfälle nachvollziehbar abbilden. Ein vollständiger Neustart würde die Datenprobleme bestehen lassen und zusätzlich eine Migration alter Ergebnisse und Szenarien erfordern. Der Architekt empfiehlt die gezielte Sanierung. Der unabhängige Auditor begrenzt die Aussage auf geprüfte technische Fälle. Ein breiter historischer Test setzt zusätzliche Quellen zur Identität der Wertpapiere voraus.

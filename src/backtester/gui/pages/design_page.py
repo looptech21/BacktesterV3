@@ -8,9 +8,11 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
-from nicegui import events, ui
+from nicegui import background_tasks, events, ui
 
 from backtester.config import RunConfig, SweepConfig, SweepGridConfig, load_run_config
+from backtester.engine.market_check import check_scenarios
+from backtester.gui.components.data_quality import show_check
 from backtester.gui.pages.scenario_model import (
     DEFAULT_NAME_TEMPLATE,
     MAX_COMBOS,
@@ -232,6 +234,12 @@ def render_design_page(
         run_card.props("id=step-run")
         with run_card:
             ui.label("Step 4 - Run").classes("text-lg font-semibold")
+            ui.label(
+                "Diagnostic runs allow unresolved gaps with warnings. Acceptance requires complete history "
+                "and enables warm-up automatically. Neither mode unlocks ranking."
+            ).classes("text-sm text-slate-500")
+            check_button = ui.button("Check Data Quality", icon="rule").props("outline no-caps")
+            check_area = ui.column().classes("w-full gap-2")
             with ui.row().classes("w-full gap-3"):
                 preview_button = ui.button("Preview Scenarios", icon="grid_view").props("color=secondary")
                 run_button = ui.button("Run", icon="rocket_launch").props("color=primary")
@@ -239,9 +247,17 @@ def render_design_page(
             ui.label("Sweep History").classes("text-base font-semibold")
             history_container = ui.column().classes("w-full")
 
+    check_revision = 0
+
+    def _invalidate_check() -> None:
+        nonlocal check_revision
+        check_revision += 1
+        check_area.clear()
+
     def _set_generated_batch(batch: GeneratedSweepBatch | None) -> None:
         page_state["generated_batch"] = batch
         if batch is None:
+            _invalidate_check()
             stale_label.text = ""
             return
         if batch.is_stale:
@@ -340,6 +356,7 @@ def render_design_page(
             combo_warning.text = ""
 
     def _on_state_changed(*, rerender_rows: bool = False) -> None:
+        _invalidate_check()
         _mark_generated_stale()
         _persist_draft()
         _refresh_combo_hint()
@@ -680,20 +697,46 @@ def render_design_page(
         _persist_draft()
         ui.notify(f"Prepared {count} scenario{'s' if count != 1 else ''}", type="positive")
 
-    def _run_action(*, confirm_off_rows: bool = True) -> None:
-        if confirm_off_rows:
-            _confirm_off_rows_then(
-                "Run",
-                lambda: _run_action(confirm_off_rows=False),
-            )
-            return
-
+    async def _check_and_run(*, launch: bool) -> None:
+        _invalidate_check()
+        revision = check_revision
         try:
             named_expanded, _grid_values, count, _errors = _build_named_scenarios()
         except (ValueError, RuntimeError) as exc:
             ui.notify(str(exc), type="warning")
             return
 
+        check_button.disable()
+        run_button.disable()
+        with check_area, ui.row().classes("items-center"):
+            ui.spinner()
+            ui.label("Checking source files and trading sessions…")
+        try:
+            groups = await asyncio.to_thread(check_scenarios, named_expanded)
+        except Exception as exc:
+            check_area.clear()
+            ui.notify(f"Data check failed: {exc}", type="negative")
+            return
+        finally:
+            check_button.enable()
+            run_button.enable()
+        if revision != check_revision:
+            ui.notify("Settings changed. Check the current selection again.", type="warning")
+            return
+        check_area.clear()
+        blocked = sum(len(names) for names, check in groups if check["errors"])
+        with check_area:
+            scenarios = "scenario" if count == 1 else "scenarios"
+            checks = "check" if len(groups) == 1 else "checks"
+            ui.label(f"{count} {scenarios} · {len(groups)} data {checks} · {blocked} blocked").classes("font-semibold")
+            for names, check in groups:
+                if count > 1:
+                    ui.label(", ".join(names)).classes("text-sm break-all")
+                show_check(check)
+        if not launch or (count == 1 and blocked):
+            return
+        if any(check["warnings"] or check["errors"] for _, check in groups):
+            ui.notify("Data quality warnings recorded. Blocked scenarios will not reach LEAN.", type="warning")
         if count == 1:
             config = named_expanded[0][2]
             try:
@@ -880,7 +923,10 @@ def render_design_page(
 
     name_template_input.on("update:model-value", lambda _e=None: _on_name_template_change())
     preview_button.on("click", lambda _e=None: _generate_preview())
-    run_button.on("click", lambda _e=None: _run_action())
+    check_button.on("click", lambda: background_tasks.create(_check_and_run(launch=False)))
+    run_button.on(
+        "click", lambda: _confirm_off_rows_then("Run", lambda: background_tasks.create(_check_and_run(launch=True)))
+    )
 
     # Initial setup
     recent_options = _recent_config_options(backtest_service)

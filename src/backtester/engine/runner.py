@@ -15,12 +15,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 from backtester.analysis.setup_decisions import build_and_persist_setup_decision_artifacts
 from backtester.config import RunConfig
-from backtester.engine.data_converter import ConversionConfig, convert_parquet_to_lean
+from backtester.engine.data_converter import convert_parquet_to_lean
 from backtester.engine.lean_ingest import load_lean_fills
 from backtester.engine.lean_runner import LeanResult, run_lean
+from backtester.engine.market_check import check_market_data
+from backtester.engine.market_check import conversion_config as _to_conversion_config
+from backtester.engine.market_check import validate_settings as _preflight
+from backtester.engine.selected_minutes import sha256_file
 from backtester.engine.trade_matcher import MatchingResult, match_trades_fifo
 from backtester.experiment import execution_evidence, experiment_id, source_fingerprint
 from backtester.io_utils import write_json
@@ -79,25 +84,6 @@ def _build_run_dir(output_root: Path, run_name: str, exp_id: str) -> Path:
             idx += 1
 
 
-def _to_conversion_config(config: RunConfig, tickers: list[str]) -> ConversionConfig:
-    return ConversionConfig(
-        parquet_root=Path(config.data.parquet_root),
-        lean_data_root=Path(config.data.lean_data_root),
-        cache_root=Path(config.data.cache_root),
-        tickers=tickers,
-        start_date=config.period.start_date,
-        end_date=config.period.end_date,
-        timezone=config.data.timezone,
-        rth_start=config.data.rth_start,
-        rth_end=config.data.rth_end,
-        source_layout=config.data.source_layout,
-        lean_feed_scope=config.data.lean_feed_scope,
-        split_adjustment_mode=config.data.split_adjustment_mode,
-        split_events_file=Path(config.data.split_events_file),
-        split_adjust_volume=config.data.split_adjust_volume,
-    )
-
-
 # ---------------------------------------------------------------------------
 # Pipeline stages
 # ---------------------------------------------------------------------------
@@ -112,11 +98,6 @@ def _stage_convert(
     dry_run: bool = False,
 ) -> StageResult:
     """Stage 1: Convert parquet OHLCV data to LEAN minute format."""
-    if not config.runner.auto_convert_data:
-        return StageResult(
-            stage="convert", status="skipped", duration_ms=0, detail={"reason": "auto_convert_data=false"}
-        )
-
     if dry_run:
         return StageResult(stage="convert", status="skipped", duration_ms=0, detail={"reason": "dry_run"})
 
@@ -127,8 +108,24 @@ def _stage_convert(
     try:
         from dataclasses import replace
 
+        check = check_market_data(config, tickers)
+        write_json(
+            run_dir / "data_quality.json",
+            {"preflight": check, "errors": check["errors"], "warnings": check["warnings"]},
+        )
+        if check["errors"]:
+            raise ValueError(" | ".join(check["errors"][:10]))
         conv_config = replace(_to_conversion_config(config, tickers), lean_data_root=run_dir / "lean_data")
         report = convert_parquet_to_lean(conv_config)
+        report.quality["preflight"] = check
+        report.quality["warnings"].extend(w for w in check["warnings"] if w not in report.quality["warnings"])
+        if any(check["files"].get(i["path"]) != i.get("sha256") for i in report.quality["inputs"]) or any(
+            not Path(path).is_file() or sha256_file(Path(path)) != digest for path, digest in check["files"].items()
+        ):
+            report.quality["errors"].append("Sources changed after data check")
+        if report.quality["errors"]:
+            check["status"] = "blocked"
+            check["errors"].extend(report.quality["errors"])
         write_json(run_dir / "data_quality.json", report.quality)
         if report.quality["errors"] or report.unreadable_files:
             raise ValueError(f"Invalid source data: {report.quality['errors'][:10]}")
@@ -280,6 +277,9 @@ def _check_execution(
     quantities = Counter()
     commissions = Counter()
     for item in fills:
+        fill_day = datetime.fromisoformat(item["fill_ts_utc"]).astimezone(ZoneInfo("America/New_York")).date()
+        if not config.period.start_date <= fill_day <= config.period.end_date:
+            issues.append(f"Fill outside evaluation period: {item['order_id']}")
         quantities[item["order_id"]] += item["qty"]
         commissions[item["order_id"]] += item["fee"]
         if item["experiment_id"] != exp_id:
@@ -291,6 +291,13 @@ def _check_execution(
         if abs(commissions[oid] - target) > 1e-8:
             issues.append(f"Commission differs from configured amount for order {oid}")
     debug = json.loads((run_dir / "lean_runtime_debug.json").read_bytes())
+    if config.use_warmup:
+        check = json.loads((run_dir / "data_quality.json").read_bytes())["preflight"]
+        expected = {symbol: len(rows) for symbol, rows in check["history"].items()}
+        if debug.get("warmup_sessions") != expected:
+            issues.append("LEAN warm-up history differs from the preflight")
+        if debug.get("precomputed_indicator_hits") != 0:
+            issues.append("Extended-session indicators in regular-close scan")
     positions = Counter()
     for lot in matching.open_lots:
         positions[lot["symbol"]] += lot["remaining_qty"]
@@ -298,38 +305,6 @@ def _check_execution(
         if debug.get(key) != dict(positions):
             issues.append(f"Unreconciled final holdings: {key}")
     return issues
-
-
-def _preflight(config: RunConfig, tickers: list[str]) -> None:
-    if not tickers:
-        raise ValueError(f"Universe mode '{config.universe.mode}' resolved zero symbols")
-    from backtester.engine.data_converter import source_interval_minutes
-
-    if config.universe.mode == "all":
-        raise ValueError("Historical universe eligibility not certified. Select an explicit fixed list.")
-    if not config.runner.auto_convert_data:
-        raise ValueError("Unverified external ZIPs are unsupported. Enable conversion.")
-    if not config.execution.long_only:
-        raise ValueError("Only long-only accounting has been implemented")
-    if config.data.timestamp_alignment != "auto":
-        raise ValueError("Only source interval-start timestamps with auto alignment are supported")
-    if config.execution.exit_session_scope != "rth_only" or config.execution.order_session_scope != "rth_only":
-        raise ValueError("Extended hours execution is not validated. Use rth_only for orders and exits.")
-    if (config.data.timezone, config.data.rth_start, config.data.rth_end) != ("America/New_York", "09:30", "16:00"):
-        raise ValueError("Only regular US equity hours in New York are validated")
-    step = source_interval_minutes(config.data.parquet_root)
-    for setup in (config.setups.episodic_pivot, config.setups.common_breakout):
-        if not setup.enabled:
-            continue
-        if setup.ma_exit_execution == "moc":
-            raise ValueError("MOC is disabled until auction timing is validated")
-        if any(minutes % step for minutes in setup.entry_ladder_minutes):
-            raise ValueError(
-                f"Entry windows must use whole {step}-minute bars. Select finer data or compatible windows."
-            )
-    ep = config.setups.episodic_pivot
-    if ep.enabled and ep.opening_volume_window_minutes % step:
-        raise ValueError("Opening volume window must use whole source bars")
 
 
 # ---------------------------------------------------------------------------
@@ -431,16 +406,20 @@ def run_pipeline(
             status=status,
         )
         manifest["execution_evidence"] = evidence
+        if check := quality.get("preflight"):
+            manifest["data_check"] = {k: v for k, v in check.items() if k not in ("symbols", "history", "files")}
+            manifest["data_check"]["symbols"] = {
+                sym: {k: v for k, v in item.items() if k != "days"} for sym, item in check["symbols"].items()
+            }
         manifest["quality_status"] = metrics["quality_status"]
         manifest["quality_reasons"] = metrics["quality_reasons"]
         write_json(run_dir / "run_manifest.json", manifest)
         return RunResult(exp_id, config.run_name, run_dir, config, trades, metrics, manifest, status, stages, failure)
 
     try:
-        if not dry_run and config.universe.mode == "all":
-            raise ValueError("Historical universe eligibility not certified. Select an explicit fixed list.")
-        tickers = config.resolved_tickers()
-        if not tickers or not dry_run:
+        if dry_run or config.universe.mode != "all":
+            tickers = config.resolved_tickers()
+        if dry_run and not tickers:
             _preflight(config, tickers)
     except Exception as exc:
         stages.append(StageResult("convert", "error", 0, error=str(exc)))
@@ -515,7 +494,9 @@ def run_pipeline(
         ]
         if not isinstance(marks, list) or not marks:
             raise ValueError("Missing portfolio equity history")
-        sessions = sorted(set.intersection(*(set(symbol["session_dates"]) for symbol in quality["symbols"].values())))
+        sessions = sorted(
+            set.intersection(*(set(symbol["regular_session_dates"]) for symbol in quality["symbols"].values()))
+        )
         metrics = compute_run_metrics(
             trades, fills=fills, run_dir=run_dir, config=config, setup_decisions=decisions, source_sessions=sessions
         )

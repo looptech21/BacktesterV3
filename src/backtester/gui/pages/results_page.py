@@ -9,6 +9,7 @@ import plotly.graph_objects as go
 import yaml
 from nicegui import ui
 
+from backtester.gui.components.data_quality import show_saved_quality
 from backtester.gui.components.metrics_cards import MetricsCards
 from backtester.gui.components.progress import PipelineProgress
 from backtester.gui.components.trade_inspection import TradeInspectionPanel
@@ -263,6 +264,7 @@ def render_results_page(state: AppState, backtest_service: BacktestService) -> N
             ui.tab("overview", "Overview", icon="show_chart").props("inline-label")
             ui.tab("journal", "Trade journal", icon="receipt_long").props("inline-label")
             ui.tab("setups", "Setup decisions", icon="fact_check").props("inline-label")
+            ui.tab("data", "Data Quality", icon="rule").props("inline-label")
             ui.tab("details", "Run details", icon="tune").props("inline-label")
         with ui.column().classes("w-full gap-4").bind_visibility_from(tabs, "value", value="overview"):
             metrics_cards = MetricsCards()
@@ -272,6 +274,7 @@ def render_results_page(state: AppState, backtest_service: BacktestService) -> N
             inspection_panel = TradeInspectionPanel()
             execution_container = ui.column().classes("w-full")
         setup_decisions_container = ui.column().classes("w-full").bind_visibility_from(tabs, "value", value="setups")
+        data_container = ui.column().classes("w-full gap-3").bind_visibility_from(tabs, "value", value="data")
         with ui.column().classes("w-full").bind_visibility_from(tabs, "value", value="details"):
             progress = PipelineProgress()
             details_container = ui.column().classes("w-full")
@@ -315,6 +318,9 @@ def render_results_page(state: AppState, backtest_service: BacktestService) -> N
             if not isinstance(run_config, dict):
                 run_config = {}
             manifest = artifacts.get("manifest", {})
+            data_container.clear()
+            with data_container, ui.card().classes("w-full"):
+                show_saved_quality(artifacts)
 
             setup_decisions_raw = artifacts.get("setup_decisions", [])
             if not isinstance(setup_decisions_raw, list):

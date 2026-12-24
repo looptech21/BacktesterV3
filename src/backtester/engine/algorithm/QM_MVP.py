@@ -306,8 +306,29 @@ class QM_MVP(QCAlgorithm):
         self.precomputed_premarket_features: dict[str, dict[date, dict[str, float]]] = {}
         self._init_precomputed_sources()
 
+        if self.run_config.use_warmup:
+            report = json.loads(Path("/Lean/Results/data_quality.json").read_bytes())
+            self._seed_history(report["preflight"]["history"])
+
         for ticker, symbol in self.symbol_map.items():
             self.Consolidate(symbol, Resolution.Daily, self._make_daily_handler(ticker))
+
+    def _seed_history(self, history: dict[str, list[dict]]) -> None:
+        """Only D-1 creates candidates. LEAN itself starts with cash on the evaluation date."""
+        first = us_equity_sessions(self.run_config.period.start_date, self.run_config.period.end_date)[0]
+        self.runtime_debug["warmup_sessions"] = {}
+        for ticker in self.tickers:
+            frame = self.daily_history[ticker]
+            previous = None
+            for row in history[ticker]:
+                day = date.fromisoformat(row["trading_day"])
+                if day >= self.run_config.period.start_date or (previous and day <= previous):
+                    raise ValueError(f"{ticker}: invalid warm-up dates")
+                frame.loc[len(frame)] = {**row, "ticker": ticker, "trading_day": day}
+                previous = day
+            self.runtime_debug["warmup_sessions"][ticker] = len(frame)
+            if previous and self._next_trading_day(previous) == first:
+                self._scan_daily_history(ticker, previous, frame, regular_close_utc(previous))
 
     def _make_daily_handler(self, ticker: str):
         def _handler(*args: Any) -> None:
@@ -1245,14 +1266,17 @@ class QM_MVP(QCAlgorithm):
         self.daily_history[ticker] = hist
 
         self._evaluate_position_close(ticker, day, hist)
+        self._scan_daily_history(ticker, day, hist, self._scan_time(day))
+
+    def _scan_daily_history(self, ticker: str, day: date, hist: pd.DataFrame, available: datetime) -> None:
         signal_day = self._next_trading_day(day)
         if signal_day > self.run_config.period.end_date:
             return
         # The prepared daily features include after-hours data through 20:00 ET.
         # The exchange consolidator delivers its bar at the regular close.
-        ctx = DailyScanContext(signal_day=signal_day, generated_at_utc=self._scan_time(day))
+        ctx = DailyScanContext(signal_day=signal_day, generated_at_utc=available)
 
-        close_value = float(row.get("close", 0.0))
+        close_value = float(hist.iloc[-1]["close"])
         universe_eval = self._evaluate_universe_filters(
             ticker=ticker,
             day=day,
@@ -1272,6 +1296,7 @@ class QM_MVP(QCAlgorithm):
         if not passed_universe:
             self._trace_setup_event(
                 "scanner_rejected",
+                scan_available_utc=available.isoformat(),
                 symbol=ticker,
                 setup_type="scanner_global",
                 scan_day=str(day),
@@ -1322,6 +1347,7 @@ class QM_MVP(QCAlgorithm):
                 created_intents += 1
                 self._trace_setup_event(
                     "candidate_created",
+                    scan_available_utc=available.isoformat(),
                     symbol=setup.symbol,
                     setup_type=setup.setup_type,
                     setup_lot_id=setup_lot_id,

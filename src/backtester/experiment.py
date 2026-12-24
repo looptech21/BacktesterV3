@@ -24,6 +24,13 @@ def experiment_id(config: RunConfig) -> str:
     config_dump.pop("runner", None)
     config_dump.pop("output", None)
     config_dump.pop("run_name", None)
+    # Preserve existing scenario IDs when the new controls are at their legacy defaults.
+    if not config.period.warmup:
+        config_dump["period"].pop("warmup")
+    if config.data.quality_mode == "diagnostic":
+        config_dump["data"].pop("quality_mode")
+    if config.data.halts_file is None:
+        config_dump["data"].pop("halts_file")
     normalized = canonical_json(config_dump)
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
 

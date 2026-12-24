@@ -258,8 +258,10 @@ def _prepare_frame(
     if df.empty:
         return df
     duration = pd.Timedelta(minutes=minutes)
-    if df.source_start.diff().lt(duration).any():
-        raise ValueError("duplicate or overlapping source intervals")
+    overlaps = df.source_start.diff().lt(duration)
+    if overlaps.any():
+        examples = df.loc[overlaps, "source_start"].head(5).astype(str).tolist()
+        raise ValueError(f"{int(overlaps.sum())} duplicate or overlapping source intervals at {examples}")
 
     # LEAN delivers a minute row at its end. A 09:30–09:35 bar must be
     # encoded at 09:34 so that its high and low first arrive at 09:35.
@@ -291,10 +293,12 @@ def _prepare_frame(
     gaps = df.source_start.diff().gt(duration) & df.trading_day.eq(df.trading_day.shift())
     stats["intraday_gaps"] += int(gaps.sum())
     regular = regular.loc[mask]
+    df["regular"] = regular
     stats["regular_hours_gaps"] += int((gaps & regular & regular.shift(fill_value=False)).sum())
     stats["regular_hours_rows"] += int(regular.sum())
     # Consecutive gaps cannot reveal a missing open, close or whole regular session.
     regular_days = df.loc[regular, "trading_day"]
+    stats["regular_session_dates"].extend(day.isoformat() for day in regular_days.unique())
     if minutes == 1:
         # Count by day so rows outside the exchange calendar cannot mask a missing session.
         stats.setdefault("_regular_counts", {}).update(regular_days.value_counts().to_dict())
@@ -304,6 +308,21 @@ def _prepare_frame(
         if day not in opens or day not in closes:
             stats["incomplete_regular_sessions"].append(day.isoformat())
     return df
+
+
+def _symbol_stats() -> dict:
+    return {
+        "session_dates": [],
+        "regular_session_dates": [],
+        "sessions": 0,
+        "rows": 0,
+        "intraday_gaps": 0,
+        "regular_hours_gaps": 0,
+        "regular_hours_rows": 0,
+        "incomplete_regular_sessions": [],
+        "mixed_session_bars": 0,
+        "excluded_bars": 0,
+    }
 
 
 def _quality_report(cfg: ConversionConfig, symbols: set[str], files: list[Path], minutes: int) -> dict:
@@ -335,18 +354,7 @@ def _quality_report(cfg: ConversionConfig, symbols: set[str], files: list[Path],
         found[path.parent.name.split("=", 1)[1].upper()].add(int(path.stem.split("=")[1]))
     for symbol in sorted(symbols):
         missing = sorted(years - found[symbol])
-        quality["symbols"][symbol] = {
-            "missing_years": missing,
-            "session_dates": [],
-            "sessions": 0,
-            "rows": 0,
-            "intraday_gaps": 0,
-            "regular_hours_gaps": 0,
-            "regular_hours_rows": 0,
-            "incomplete_regular_sessions": [],
-            "mixed_session_bars": 0,
-            "excluded_bars": 0,
-        }
+        quality["symbols"][symbol] = {"missing_years": missing, **_symbol_stats()}
         if missing:
             quality["errors"].append(f"{symbol}: missing parquet years {missing}")
 
@@ -420,7 +428,7 @@ def _check_coverage(cfg: ConversionConfig, quality: dict) -> None:
                 quality["warnings"].append(
                     f"{symbol}: {sum(missing.values())} missing scheduled minutes across {len(missing)} sessions"
                 )
-        days = stats["session_dates"]
+        days = stats["regular_session_dates"]
         stats["sessions"] = len(days)
         stats["missing_sessions"] = sorted(set(expected) - set(days))
         if not days:
