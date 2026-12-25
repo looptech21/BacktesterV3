@@ -2,18 +2,97 @@
 
 import argparse
 import json
+from datetime import date
 from pathlib import Path
+from uuid import uuid4
 
-from validate_reference import OUTPUT, ROOT
-
+from backtester.analysis.market_data import history_dates, history_sessions
+from backtester.analysis.minute_audit import NY, read_reference, regular_minutes
+from backtester.analysis.reference_windows import reference_settings
+from backtester.analysis.sessions import us_equity_sessions
 from backtester.config import RunConfig
 from backtester.engine.runner import run_pipeline
+from backtester.engine.selected_minutes import selected_symbols, sha256_file
+from backtester.engine.split_adjustments import load_split_events
+from backtester.io_utils import write_json
+from backtester.paths import SPLIT_EVENTS_FILE
+
+ROOT = Path(__file__).resolve().parents[1]
+OUTPUT = ROOT / "outputs" / "validation"
 
 
-def pilot_config(feed: Path, symbol: str, setup: str, mode: str, halts: Path | None) -> RunConfig:
+def prepare_reference(source: Path, config: RunConfig) -> None:
+    """Keep the entire comparison feed isolated. Never patch the monthly source."""
+    (symbol,) = config.universe.tickers
+    end = config.period.end_date
+    prior = history_dates(config.period.start_date, history_sessions(config))
+    if len(prior) != history_sessions(config) or config.data.quality_mode != "diagnostic":
+        raise ValueError("Reference feeds require a full diagnostic lookback")
+    start = prior[0]
+    split_events = load_split_events(SPLIT_EVENTS_FILE, tickers={symbol}, end_date=end)
+    if any(e.ex_date >= start for e in split_events.get(symbol, [])):
+        raise ValueError("Split inside reference period")
+    digest = sha256_file(source)
+    reference = read_reference(source, symbol, start, end)
+    grid = regular_minutes(start, end)
+    if sha256_file(source) != digest or not grid.isin(reference.index).all():
+        raise ValueError("Reference changed or contains missing regular minutes")
+    bars = reference.loc[grid].rename_axis("ts_utc").reset_index()
+    bars["symbol"] = symbol
+    bars["session_date"] = bars.ts_utc.dt.tz_convert(NY).dt.date
+    bars["is_rth"] = True
+    root = config.data.parquet_root.parent.parent
+    if not root.is_relative_to(OUTPUT.resolve()):
+        raise ValueError("Use a new private reference directory under outputs/validation")
+    root.mkdir(exist_ok=False, parents=True)
+    outputs = {}
+    for year, rows in bars.groupby(bars.session_date.map(lambda d: d.year)):
+        path = config.data.parquet_root / f"symbol={symbol}" / f"year={year}.parquet"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rows.to_parquet(path, index=False)
+        outputs[str(path.relative_to(root))] = sha256_file(path)
+    write_json(
+        root / "reference.json",
+        {
+            "source": str(source.resolve()),
+            "sha256": digest,
+            "symbol": symbol,
+            "start": start,
+            "end": end,
+            "rows": len(bars),
+            "outputs": outputs,
+            "scope": "diagnostic_only",
+        },
+    )
+
+
+def pilot_config(
+    feed: Path,
+    symbol: str,
+    setup: str,
+    mode: str,
+    halts: Path | None,
+    start: date = date(2025, 6, 3),
+    end: date = date(2025, 7, 30),
+    variant: str = "reference",
+    *,
+    pivot_stop_multiple: float | None = None,
+    pivot_trailing_days: int | None = None,
+) -> RunConfig:
+    name = f"pilot_{symbol}_{setup}_{mode}" + ("_wp9" if variant == "wp9" else "")
+    settings = reference_settings(setup, variant).model_dump()
+    if pivot_stop_multiple is not None or pivot_trailing_days is not None:
+        if setup == "breakout":
+            raise ValueError("Pivot controls require an enabled pivot")
+        if pivot_stop_multiple is not None:
+            settings["episodic_pivot"]["max_stop_multiple"] = pivot_stop_multiple
+            name += f"_cap{pivot_stop_multiple:g}".replace(".", "p")
+        if pivot_trailing_days is not None:
+            settings["episodic_pivot"]["trailing_ma_days"] = pivot_trailing_days
+            name += f"_sma{pivot_trailing_days}"
     return RunConfig.model_validate(
         {
-            "run_name": f"pilot_{symbol}_{setup}_{mode}",
+            "run_name": name,
             "data": {
                 "parquet_root": feed.resolve() / "bars/1m",
                 "lean_feed_scope": "rth",
@@ -22,11 +101,8 @@ def pilot_config(feed: Path, symbol: str, setup: str, mode: str, halts: Path | N
                 "halts_file": halts,
             },
             "universe": {"tickers": [symbol]},
-            "period": {"start_date": "2025-06-03", "end_date": "2025-07-30", "warmup": True},
-            "setups": {
-                "common_breakout": {"enabled": setup != "pivot"},
-                "episodic_pivot": {"enabled": setup != "breakout"},
-            },
+            "period": {"start_date": start, "end_date": end, "warmup": True},
+            "setups": settings,
             "runner": {"mode": "docker"},
             "output": {"dir": OUTPUT / "runs"},
         }
@@ -35,26 +111,50 @@ def pilot_config(feed: Path, symbol: str, setup: str, mode: str, halts: Path | N
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--feed", type=Path, required=True, help="Root of a prepared one-minute extract")
+    sources = parser.add_mutually_exclusive_group(required=True)
+    sources.add_argument("--feed", type=Path, help="Root of a prepared one-minute extract")
+    sources.add_argument(
+        "--reference-file", type=Path, help="Separate full per-symbol comparison file, diagnostic only"
+    )
     parser.add_argument("--symbol", required=True)
     parser.add_argument("--setup", choices=["pivot", "breakout", "both"], required=True)
     parser.add_argument("--mode", choices=["diagnostic", "acceptance"], default="diagnostic")
+    parser.add_argument("--variant", choices=["reference", "wp9"], default="reference")
+    parser.add_argument("--pivot-stop-multiple", type=float, choices=[1.0, 1.5])
+    parser.add_argument("--pivot-trailing-days", type=int, choices=[10, 20])
     parser.add_argument("--halts", type=Path)
+    parser.add_argument("--start", type=date.fromisoformat, default=date(2025, 6, 3))
+    parser.add_argument("--end", type=date.fromisoformat, default=date(2025, 7, 30))
     args = parser.parse_args()
-    symbol = args.symbol.upper()
-    config = pilot_config(args.feed, symbol, args.setup, args.mode, args.halts)
+    (symbol,) = selected_symbols([args.symbol], args.start, args.end)
+    feed = args.feed or OUTPUT / "reference" / uuid4().hex
+    config = pilot_config(
+        feed,
+        symbol,
+        args.setup,
+        args.mode,
+        args.halts,
+        args.start,
+        args.end,
+        args.variant,
+        pivot_stop_multiple=args.pivot_stop_multiple,
+        pivot_trailing_days=args.pivot_trailing_days,
+    )
+    if args.reference_file:
+        prepare_reference(args.reference_file, config)
+    dates = [str(d) for d in us_equity_sessions(args.start, args.end)]
     result = run_pipeline(config, repo_root=ROOT)
     print(result.run_dir, flush=True)
     if result.status != "ok" or len(result.stages) != 5 or any(s.status != "ok" for s in result.stages):
         raise SystemExit(result.error or "Incomplete pipeline")
     debug = json.loads((result.run_dir / "lean_runtime_debug.json").read_bytes())
-    required = 63 if args.setup == "pivot" else 103
-    if debug["warmup_sessions"] != {symbol: required} or debug["daily_bars"] != 40:
+    required = history_sessions(config)
+    if debug["warmup_sessions"] != {symbol: required} or debug["daily_bars"] != len(dates):
         raise SystemExit("Wrong prior history or daily bar count")
     if debug["precomputed_indicator_hits"] or debug["precomputed_indicator_load_errors"]:
         raise SystemExit("Unexpected use of daily indicators")
     metrics = result.metrics
-    if len(metrics["equity_dates"]) != 40 or metrics["missing_source_sessions"] or metrics["missing_equity_sessions"]:
+    if metrics["equity_dates"] != dates or metrics["missing_source_sessions"] or metrics["missing_equity_sessions"]:
         raise SystemExit("Incomplete portfolio coverage")
     print(
         "history",

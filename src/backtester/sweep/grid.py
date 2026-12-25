@@ -42,6 +42,8 @@ def _check_variant(config: RunConfig, varied: set[str]) -> None:
                 raise ValueError(f"Inactive stop cap: {path}")
             if field == "ma_exit_execution" and setup.ma_exit_execution != "next_open":
                 raise ValueError("MOC is disabled")
+            if field == "ma_alignment_tolerance_pct" and setup.ma_alignment_mode == "rising_contact":
+                raise ValueError(f"Inactive rule: {path}")
             dependencies = {
                 "ma_alignment_periods": "require_ma_alignment",
                 "ma_alignment_tolerance_pct": "require_ma_alignment",

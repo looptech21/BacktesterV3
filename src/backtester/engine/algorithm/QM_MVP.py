@@ -15,6 +15,7 @@ import json
 import sys
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
@@ -35,7 +36,7 @@ from backtester.engine.algorithm.exit_engine import (
 from backtester.engine.algorithm.order_queue import OrderQueue
 from backtester.engine.algorithm.policies import calc_position_size, cap_qty_by_margin
 from backtester.engine.strategies.common_breakout import CommonBreakoutAdapter, CommonBreakoutParams
-from backtester.engine.strategies.episodic_pivot import EpisodicPivotAdapter, EpisodicPivotParams
+from backtester.engine.strategies.episodic_pivot import EpisodicPivotAdapter, EpisodicPivotParams, opening_gap_pct
 from backtester.models import DailyScanContext, OrderIntent, SetupIntent
 
 ORDER_TAG_PREFIX = "b3v1|"
@@ -797,43 +798,43 @@ class QM_MVP(QCAlgorithm):
 
         return True, None, evidence
 
-    def _compute_adr_dollar(self, ticker: str, today: date, period: int) -> float | None:
+    def _compute_adr_dollar(self, ticker: str, today: date, period: int) -> Fraction | None:
         hist = self._daily_history_before(ticker, today)
         if hist.empty:
             return None
-        width = pd.to_numeric(hist["high"], errors="coerce") - pd.to_numeric(hist["low"], errors="coerce")
-        tail = width.tail(max(1, int(period)))
+        tail = hist.tail(max(1, int(period)))[["high", "low"]].apply(pd.to_numeric, errors="coerce").dropna()
         if tail.empty:
             return None
-        value = float(tail.mean())
+        widths = (Fraction(str(high)) - Fraction(str(low)) for high, low in tail.itertuples(index=False, name=None))
+        value = sum(widths) / len(tail)
         return value if value > 0 else None
 
-    def _compute_atr_dollar(self, ticker: str, today: date, period: int) -> float | None:
+    def _compute_atr_dollar(self, ticker: str, today: date, period: int) -> Fraction | None:
         hist = self._daily_history_before(ticker, today)
         if len(hist) < 2:
             return None
         highs = pd.to_numeric(hist["high"], errors="coerce")
         lows = pd.to_numeric(hist["low"], errors="coerce")
         closes = pd.to_numeric(hist["close"], errors="coerce")
-        trs: list[float] = []
-        prev_close: float | None = None
+        trs: list[Fraction] = []
+        prev_close: Fraction | None = None
         for high, low, close in zip(highs, lows, closes, strict=True):
             if not pd.notna(high) or not pd.notna(low) or not pd.notna(close):
-                prev_close = float(close) if pd.notna(close) else prev_close
+                prev_close = Fraction(str(close)) if pd.notna(close) else prev_close
                 continue
-            high_f = float(high)
-            low_f = float(low)
+            high_f = Fraction(str(high))
+            low_f = Fraction(str(low))
             if prev_close is None:
                 tr = high_f - low_f
             else:
                 tr = max(high_f - low_f, abs(high_f - prev_close), abs(low_f - prev_close))
-            if tr > 0:
-                trs.append(tr)
-            prev_close = float(close)
+            # A flat but traded session still occupies a day in the ATR window.
+            trs.append(tr)
+            prev_close = Fraction(str(close))
         if not trs:
             return None
         window = trs[-max(1, int(period)) :]
-        value = float(sum(window) / len(window))
+        value = sum(window) / len(window)
         return value if value > 0 else None
 
     def _adv20_volume(self, ticker: str, today: date) -> float | None:
@@ -865,7 +866,7 @@ class QM_MVP(QCAlgorithm):
             ctx["open_price"] = float(getattr(bar, "Open", getattr(bar, "open", 0.0)) or 0.0)
 
         minute_index = int((now_est - session_open).total_seconds() // 60) - step
-        if 0 <= minute_index <= 240:
+        if 0 <= minute_index < 390:
             minute_volume = ctx.setdefault("minute_volume", {})
             if minute_index not in minute_volume:
                 minute_volume[minute_index] = float(getattr(bar, "Volume", getattr(bar, "volume", 0.0)) or 0.0)
@@ -901,7 +902,7 @@ class QM_MVP(QCAlgorithm):
             return {"status": "pending"}
 
         min_gap_pct = _safe_float(intent.metadata.get("min_gap_pct", 0.0), 0.0)
-        gap_pct = (open_price / prev_close - 1.0) * 100.0
+        gap_pct = opening_gap_pct(open_price, prev_close)
         if gap_pct < min_gap_pct:
             return {
                 "status": "fail",
@@ -912,19 +913,26 @@ class QM_MVP(QCAlgorithm):
 
         opening_minutes = max(1, int(intent.metadata.get("opening_volume_window_minutes", 20) or 20))
         session_open = ctx["session_open"]
-        if now_est < session_open + timedelta(minutes=opening_minutes):
+        deadline_mode = intent.metadata.get("opening_volume_mode") == "by_deadline"
+        elapsed = int((now_est - session_open).total_seconds() // 60)
+        if elapsed < opening_minutes and not deadline_mode:
             return {"status": "pending"}
 
         step = getattr(self, "_bar_step_minutes", 1)
-        if any(i not in ctx["minute_volume"] for i in range(0, opening_minutes, step)):
+        observed = min(opening_minutes, elapsed // step * step)
+        if observed <= 0:
+            return {"status": "pending"}
+        if any(i not in ctx["minute_volume"] for i in range(0, observed, step)):
             return {"status": "fail", "code": "EP_OPENING_GAP", "message": "Missing opening volume bars"}
         adv20 = self._adv20_volume(ticker, now_est.date())
         if adv20 is None or adv20 <= 0:
             return {"status": "fail", "code": "EP_ADV20_MISSING", "message": "ADV20 missing/invalid"}
-        opening_volume = self._opening_volume_first_n(ctx, opening_minutes)
+        opening_volume = self._opening_volume_first_n(ctx, observed)
         ratio = opening_volume / adv20 if adv20 > 0 else 0.0
         min_ratio = _safe_float(intent.metadata.get("min_opening_volume_ratio", 0.0), 0.0)
         if ratio < min_ratio:
+            if observed < opening_minutes:
+                return {"status": "pending"}
             return {
                 "status": "fail",
                 "code": "EP_OPENING_VOLUME_RATIO_UNDER_MIN",
@@ -933,6 +941,7 @@ class QM_MVP(QCAlgorithm):
                     "opening_volume_ratio": ratio,
                     "min_opening_volume_ratio": min_ratio,
                     "opening_volume_window_minutes": opening_minutes,
+                    "observed_minutes": observed,
                     "gate_source": "proxy_fallback",
                 },
             }
@@ -944,6 +953,7 @@ class QM_MVP(QCAlgorithm):
                 "opening_volume_ratio": ratio,
                 "min_opening_volume_ratio": min_ratio,
                 "opening_volume_window_minutes": opening_minutes,
+                "observed_minutes": observed,
                 "gate_source": "proxy_fallback",
             },
         }
@@ -1142,35 +1152,39 @@ class QM_MVP(QCAlgorithm):
         atr_period, adr_period, max_stop_multiple = self._cap_params_for_setup(setup_type)
         atr_value = self._compute_atr_dollar(ticker, today, atr_period)
         adr_value = self._compute_adr_dollar(ticker, today, adr_period)
+        ranges = {
+            "atr": float(atr_value) if atr_value is not None else None,
+            "adr": float(adr_value) if adr_value is not None else None,
+        }
         if atr_value is None or adr_value is None:
             if stop_cap_mode == "hard":
                 return {
                     "decision": "block",
                     "code": "STOP_CAP_REFERENCE_MISSING",
-                    "evidence": {"atr": atr_value, "adr": adr_value},
+                    "evidence": ranges,
                 }
             return {
                 "decision": "warn",
                 "code": "STOP_CAP_REFERENCE_MISSING_WARN",
-                "evidence": {"atr": atr_value, "adr": adr_value},
+                "evidence": ranges,
             }
 
-        risk_per_share = float(entry_price) - float(stop_price)
+        # Keep the cap inclusive even for fractional means and 1.5x multipliers.
+        risk_per_share = Fraction(str(entry_price)) - Fraction(str(stop_price))
         if risk_per_share <= 0:
             return {
                 "decision": "block",
                 "code": "STOP_NON_POSITIVE_RISK",
                 "evidence": {"entry_price": entry_price, "stop_price": stop_price},
             }
-        cap_ref = min(float(atr_value), float(adr_value))
-        cap_limit = cap_ref * float(max_stop_multiple)
+        cap_ref = min(atr_value, adr_value)
+        cap_limit = cap_ref * Fraction(str(max_stop_multiple))
         if risk_per_share > cap_limit:
             evidence = {
-                "risk_per_share": risk_per_share,
-                "cap_ref": cap_ref,
-                "cap_limit": cap_limit,
-                "atr": atr_value,
-                "adr": adr_value,
+                "risk_per_share": float(risk_per_share),
+                "cap_ref": float(cap_ref),
+                "cap_limit": float(cap_limit),
+                **ranges,
                 "max_stop_multiple": max_stop_multiple,
             }
             if stop_cap_mode == "hard":
@@ -1354,6 +1368,8 @@ class QM_MVP(QCAlgorithm):
                     trade_day=str(signal_day),
                     entry_stage=int(stage_min),
                     scan_day=str(day),
+                    rule_version=setup.metadata.get("rule_version"),
+                    **({"ma_contact": setup.metadata["ma_contact"]} if "ma_contact" in setup.metadata else {}),
                 )
         self.runtime_debug["intents_created"] += created_intents
         self._sorted_intents_by_day[signal_day] = sorted(intents, key=self._intent_sort_key)
@@ -2093,6 +2109,7 @@ class QM_MVP(QCAlgorithm):
                 stop_price=stop_price,
                 qty=int(final_qty),
                 margin_capped=bool(margin_capped),
+                **({"evidence": ep_gate["evidence"]} if ep_gate.get("evidence") else {}),
             )
 
     def OnData(self, data: Any) -> None:  # noqa: N802

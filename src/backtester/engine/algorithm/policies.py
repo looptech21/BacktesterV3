@@ -6,6 +6,8 @@ Runs inside the LEAN Docker container alongside QM_MVP.py.
 
 from __future__ import annotations
 
+from decimal import Decimal
+
 
 def calc_position_size(
     equity: float,
@@ -19,12 +21,16 @@ def calc_position_size(
         return 0
     if entry_price <= 0:
         return 0
-    per_share_risk = entry_price - stop_price
+    # Subtract quoted prices in decimal before flooring the number of shares.
+    # Binary 20.42 - 19.62 is slightly above 0.80 and costs a share at a $1,000 limit.
+    price = Decimal(str(entry_price))
+    per_share_risk = price - Decimal(str(stop_price))
     if per_share_risk <= 0:
         return 0
-    dollar_risk = equity * risk_per_trade
+    capital = Decimal(str(equity))
+    dollar_risk = capital * Decimal(str(risk_per_trade))
     risk_qty = int(dollar_risk // per_share_risk)
-    max_affordable_qty = int(equity // entry_price)
+    max_affordable_qty = int(capital // price)
     qty = min(risk_qty, max_affordable_qty)
     return max(qty, 0)
 

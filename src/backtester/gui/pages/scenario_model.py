@@ -122,6 +122,7 @@ CURATED_SWEEP_VALUES: dict[str, list[Any]] = {
     "setups.common_breakout.consolidation_low_tolerance_pct": [1.0, 2.0, 3.0, 5.0],
     "setups.common_breakout.require_tightening": [True, False],
     "setups.common_breakout.require_ma_alignment": [True, False],
+    "setups.common_breakout.ma_alignment_mode": ["minimum", "rising_contact"],
     "setups.common_breakout.ma_alignment_periods": [[10, 20], [20, 50], [20, 50, 100]],
     "setups.common_breakout.ma_alignment_tolerance_pct": [1.0, 2.0, 3.0, 5.0],
     "setups.common_breakout.require_volume_contraction": [True, False],
@@ -141,7 +142,8 @@ CURATED_SWEEP_VALUES: dict[str, list[Any]] = {
     "setups.common_breakout.ma_exit_execution": ["next_open", "moc"],
     "setups.episodic_pivot.enabled": [True, False],
     "setups.episodic_pivot.min_gap_pct": [5.0, 7.5, 10.0, 15.0, 20.0],
-    "setups.episodic_pivot.min_opening_volume_ratio": [1.5, 2.0, 3.0, 4.0, 5.0],
+    "setups.episodic_pivot.min_opening_volume_ratio": [1.0, 1.5, 2.0, 3.0, 4.0, 5.0],
+    "setups.episodic_pivot.opening_volume_mode": ["window_end", "by_deadline"],
     "setups.episodic_pivot.opening_volume_window_minutes": [5, 10, 20, 30, 60],
     "setups.episodic_pivot.ah_pm_mode": ["off", "proxy", "full"],
     "setups.episodic_pivot.premarket_gate_source_mode": [

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import pandas as pd
 
@@ -15,12 +16,24 @@ from backtester.engine.strategies.base import SetupAdapter, ensure_daily_history
 from backtester.models import DailyScanContext, SetupSignal
 
 RULE_VERSION = "episodic_pivot_v3_reference"
+DEADLINE_VERSION = "episodic_pivot_v3_by_deadline"
+
+
+def rule_version(settings) -> str:
+    return DEADLINE_VERSION if settings.opening_volume_mode == "by_deadline" else RULE_VERSION
+
+
+def opening_gap_pct(open_price: float, previous_close: float) -> float:
+    """Keep exact threshold equality for quoted prices such as 5.72 vs 5.20."""
+    previous = Decimal(str(previous_close))
+    return float((Decimal(str(open_price)) - previous) * 100 / previous)
 
 
 @dataclass(frozen=True)
 class EpisodicPivotParams:
     min_gap_pct: float = 10.0
     opening_volume_window_minutes: int = 20
+    opening_volume_mode: str = "window_end"
     min_opening_volume_ratio: float = 3.0
     atr_period: int = 14
     adr_period: int = 21
@@ -78,11 +91,12 @@ class EpisodicPivotAdapter(SetupAdapter):
             stop_level=float(last["low"]),
             validity_end_ts_utc=datetime.combine(ctx.signal_day + timedelta(days=1), datetime.min.time(), tzinfo=UTC),
             metadata={
-                "rule_version": self.params.rule_version or RULE_VERSION,
+                "rule_version": self.params.rule_version or rule_version(self.params),
                 "requires_intraday_confirmation": True,
                 "confirmation_mode": "rth_gap_proxy_plus_opening_volume",
                 "min_gap_pct": self.params.min_gap_pct,
                 "opening_volume_window_minutes": self.params.opening_volume_window_minutes,
+                "opening_volume_mode": self.params.opening_volume_mode,
                 "min_opening_volume_ratio": self.params.min_opening_volume_ratio,
                 "atr_period": self.params.atr_period,
                 "adr_period": self.params.adr_period,

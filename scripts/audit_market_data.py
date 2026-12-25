@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import pandas as pd
 
-from backtester.analysis.market_data import coverage_by_day, coverage_csv, history_dates
+from backtester.analysis.market_data import coverage_by_day, coverage_csv, history_dates, setup_history_sessions
 from backtester.analysis.minute_audit import (
     OHLCV,
     audit_symbol,
@@ -16,6 +16,8 @@ from backtester.analysis.minute_audit import (
     read_reference,
     regular_minutes,
 )
+from backtester.analysis.minute_evidence import minute_evidence
+from backtester.analysis.reference_windows import reference_settings, reference_windows
 from backtester.analysis.sessions import us_equity_sessions
 from backtester.config import RunConfig, load_run_config
 from backtester.engine.market_check import check_market_data
@@ -53,7 +55,9 @@ def compare_five_minutes(raw: pd.DataFrame, prepared: pd.DataFrame, grid: pd.Dat
     }
 
 
-def raw_audit(symbols, start, end, reference, halts_file) -> dict:
+def raw_audit(
+    symbols, start, end, reference, halts_file, *, trace=False, opening_date=None, search=False, variant="reference"
+) -> dict:
     grid = regular_minutes(start, end)
     frame, inputs = read_selected_minutes(symbols, start, end)
     halts = read_halts(halts_file, symbols) if halts_file else {}
@@ -83,7 +87,7 @@ def raw_audit(symbols, start, end, reference, halts_file) -> dict:
             raw.tz_convert("America/New_York"), us_equity_sessions(start, end), 1, halts.get(sym, [])
         )
         for day in info["days"]:
-            day["conflicts"] = sum(c["start_ny"].startswith(day["date"]) for c in info["conflicts"])
+            day["conflicts"] = sum(c["regular"] and c["start_ny"].startswith(day["date"]) for c in info["conflicts"])
         if start.year == end.year == 2025 and not any(
             start <= split.ex_date <= date(2025, 7, 31) for split in splits.get(sym, [])
         ):
@@ -92,26 +96,44 @@ def raw_audit(symbols, start, end, reference, halts_file) -> dict:
                 inputs.append({"path": str(path.resolve()), "sha256": sha256_file(path)})
                 prepared = indexed_bars(pd.read_parquet(path), sym)
                 info["prepared_5m"] = compare_five_minutes(raw, prepared, grid)
+        if trace:
+            info["evidence"] = minute_evidence(sym, info, raw, ref, FROZEN_DATASET_ROOT, inputs, opening_date)
+        if search:
+            found = reference_windows(sym, info, raw, grid, variant)
+            info["search"] = found
+            print(sym, "longest", found["longest_sessions"], "candidates", len(found["candidates"]), flush=True)
         print(sym, "missing", info["missing_by_reason"], "conflicts", len(info["conflicts"]), flush=True)
     return report
 
 
-def pilot_coverage(report: dict) -> list[dict]:
+def pilot_coverage(
+    report: dict, first: date = date(2025, 6, 3), end: date = date(2025, 7, 30), variant: str = "reference"
+) -> list[dict]:
     """Assess the complete pilot including lookback, without selecting a duplicate price."""
-    first, last = date(2025, 6, 3), "2025-07-30"
+    last = str(end)
+    evaluation = us_equity_sessions(first, end)
+    if not evaluation:
+        raise ValueError("No trading sessions in evaluation period")
     result = []
     for symbol, info in report["symbols"].items():
-        for setup, count in (("breakout", 103), ("pivot", 63), ("both", 103)):
-            start = str(history_dates(first, count)[0])
+        for setup in ("breakout", "pivot", "both"):
+            count = setup_history_sessions(reference_settings(setup, variant))
+            prior = history_dates(first, count)
+            start = str(prior[0] if prior else first)
             rows = [r for r in info["days"] if start <= r["date"] <= last]
             unresolved = sum(r["unresolved_minutes"] for r in rows)
             conflicts = [
                 c["start_ny"] for c in info["conflicts"] if c["regular"] and start <= c["start_ny"][:10] <= last
             ]
             splits = [event for event in info["split_events"] if start <= event["date"] <= last]
-            if len(rows) != count + 40 or splits or conflicts or any(r["halt_conflicts"] for r in rows):
+            incomplete = len(prior) != count or [r["date"] for r in rows] != [str(d) for d in (*prior, *evaluation)]
+            contradiction = any(
+                r["reason"] == "contradiction" and start <= r["start_ny"][:10] <= last
+                for r in info.get("intervals", [])
+            )
+            if incomplete or splits or conflicts or contradiction or any(r["halt_conflicts"] for r in rows):
                 status = "blocked"
-            elif unresolved:
+            elif unresolved or any(r.get("regular_bars") == 0 for r in rows):
                 status = "diagnostic_only"
             else:
                 status = "candidate"
@@ -119,6 +141,7 @@ def pilot_coverage(report: dict) -> list[dict]:
                 {
                     "symbol": symbol,
                     "strategy": setup,
+                    **({"variant": variant} if variant != "reference" else {}),
                     "data_start": start,
                     "evaluation_start": str(first),
                     "end": last,
@@ -167,6 +190,11 @@ def main() -> int:
     parser.add_argument("--start", type=date.fromisoformat)
     parser.add_argument("--end", type=date.fromisoformat)
     parser.add_argument("--reference", type=Path, help="Directory with separate <symbol>.parquet files")
+    parser.add_argument("--trace", action="store_true", help="Trace regular gaps and conflicts across prepared bars")
+    parser.add_argument("--opening-date", type=date.fromisoformat, help="Also trace 09:30-10:00 New York on this date")
+    parser.add_argument("--search", action="store_true", help="Find contiguous raw histories and setup candidates")
+    parser.add_argument("--variant", choices=["reference", "wp9"], default="reference")
+    parser.add_argument("--pilot-start", type=date.fromisoformat, help="Evaluate a fixed pilot through --end")
     parser.add_argument("--halts", type=Path)
     parser.add_argument("--output", type=Path, help="New directory below outputs/validation")
     args = parser.parse_args()
@@ -175,6 +203,14 @@ def main() -> int:
         parser.error("Use a new report directory under outputs/validation")
     if args.raw and (not args.start or not args.end):
         parser.error("Specify --start and --end for raw minutes")
+    if (args.trace or args.opening_date or args.search or args.pilot_start) and not args.raw:
+        parser.error("Tracing, search and pilot selection require --raw")
+    if args.variant != "reference" and not (args.search or args.pilot_start):
+        parser.error("--variant requires --search or --pilot-start")
+    if args.pilot_start and not args.start <= args.pilot_start <= args.end:
+        parser.error("Pilot start must be inside the raw period")
+    if args.opening_date and args.opening_date not in us_equity_sessions(args.start, args.end):
+        parser.error("Choose an opening session inside the raw period")
     if args.config and (args.halts or args.reference or args.start or args.end):
         parser.error("Set the period and data.halts_file in the run configuration")
     directory.mkdir(parents=True, exist_ok=False)
@@ -185,7 +221,22 @@ def main() -> int:
         return 2 if report["errors"] else 0
     if args.raw:
         symbols = selected_symbols(args.raw, args.start, args.end)
-        save(directory, "raw", raw_audit(symbols, args.start, args.end, args.reference, args.halts))
+        report = raw_audit(
+            symbols,
+            args.start,
+            args.end,
+            args.reference,
+            args.halts,
+            trace=args.trace or bool(args.opening_date),
+            opening_date=args.opening_date,
+            search=args.search,
+            variant=args.variant,
+        )
+        save(directory, "raw", report)
+        if args.pilot_start:
+            write_json(
+                directory / "pilot_coverage.json", pilot_coverage(report, args.pilot_start, args.end, args.variant)
+            )
     else:
         default_halts = OUTPUT / "qbts-halts-2025.csv"
         suite(

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -168,18 +169,19 @@ def evaluate_daily_ma_exit(
     if len(df) < ma_days:
         return None
 
-    close = pd.to_numeric(df["close"], errors="coerce")
-    if close.isna().iloc[-1]:
+    close = pd.to_numeric(df["close"].tail(ma_days), errors="coerce")
+    if close.isna().any():
         return None
-    ma = float(close.tail(ma_days).mean())
-    last_close = float(close.iloc[-1])
-    if not pd.notna(ma):
+    prices = [Decimal(str(value)) for value in close]
+    if not all(price.is_finite() for price in prices):
+        return None
+    # Compare sums so neither strict threshold depends on float rounding.
+    total = sum(prices)
+
+    if trailing_switch_mode == "ma_above_initial_stop" and total <= Decimal(str(position.initial_stop)) * ma_days:
         return None
 
-    if trailing_switch_mode == "ma_above_initial_stop" and ma <= position.initial_stop:
-        return None
-
-    if last_close < ma:
+    if prices[-1] * ma_days < total:
         if ma_exit_execution != "next_open":
             raise ValueError("Unsupported daily exit timing")
         signal_ts_utc = available_at or regular_close_utc(scan_day)

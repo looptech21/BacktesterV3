@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import pandas as pd
 
@@ -15,6 +16,11 @@ from backtester.engine.strategies.base import SetupAdapter, ensure_daily_history
 from backtester.models import DailyScanContext, SetupSignal
 
 RULE_VERSION = "common_breakout_v3_reference"
+CONTACT_VERSION = "common_breakout_v3_rising_contact"
+
+
+def rule_version(settings) -> str:
+    return CONTACT_VERSION if settings.ma_alignment_mode == "rising_contact" else RULE_VERSION
 
 
 @dataclass(frozen=True)
@@ -29,6 +35,7 @@ class CommonBreakoutParams:
     consolidation_low_tolerance_pct: float = 2.0
     require_tightening: bool = True
     require_ma_alignment: bool = True
+    ma_alignment_mode: str = "minimum"
     ma_alignment_periods: list[int] | None = None
     ma_alignment_tolerance_pct: float = 3.0
     require_volume_contraction: bool = True
@@ -66,6 +73,27 @@ def _resolve_sma_value(
     if len(closes) < period:
         return None, "missing"
     return float(closes.tail(period).mean()), "rolling"
+
+
+def _rising_contact(df: pd.DataFrame, periods: list[int], length: int) -> dict | None:
+    """All averages rise at the scan close. A bar must touch its own day's average."""
+    if len(df) < max(periods) + max(1, length - 1):
+        return None
+    # Adjacent averages differ only by the incoming and outgoing close.
+    if any(df.close.iloc[-1] <= df.close.iloc[-period - 1] for period in periods):
+        return None
+    # Compare sums in quoted decimal prices. A rolling float mean can move
+    # an exact contact just outside the candle, even with cent prices.
+    closes = [Decimal(str(c)) for c in df.close.tail(max(periods) + length - 1)]
+    candles = list(df.tail(length)[["low", "high", "trading_day"]].itertuples(index=False, name=None))
+    for period in periods:
+        total = sum(closes[-period:])
+        for offset, (low, high, day) in enumerate(reversed(candles)):
+            if offset:
+                total += closes[-period - offset] - closes[-offset]
+            if Decimal(str(low)) * period <= total <= Decimal(str(high)) * period:
+                return {"period": period, "day": str(day), "average": float(total / period)}
+    return None
 
 
 class CommonBreakoutAdapter(SetupAdapter):
@@ -128,9 +156,15 @@ class CommonBreakoutAdapter(SetupAdapter):
                 if second_range >= first_range:
                     continue
 
-            # MA alignment: last close must be within tolerance of each specified MA
+            # The historical reference is a one-sided floor, with no upper bound.
             ma_alignment_source = "disabled"
-            if p.require_ma_alignment:
+            contact = None
+            if p.require_ma_alignment and p.ma_alignment_mode == "rising_contact":
+                contact = _rising_contact(df, p.ma_alignment_periods or [10, 20], cons_len)
+                if contact is None:
+                    continue
+                ma_alignment_source = "rising_contact"
+            elif p.require_ma_alignment:
                 ma_periods = p.ma_alignment_periods or [20, 50]
                 last_close = float(df["close"].iloc[-1])
                 ma_ok = True
@@ -199,7 +233,8 @@ class CommonBreakoutAdapter(SetupAdapter):
                     ctx.signal_day + timedelta(days=1), datetime.min.time(), tzinfo=UTC
                 ),
                 metadata={
-                    "rule_version": self.params.rule_version or RULE_VERSION,
+                    "rule_version": self.params.rule_version or rule_version(p),
+                    **({"ma_contact": contact} if contact else {}),
                     "cons_len": cons_len,
                     "depth_pct": depth_pct,
                     "impulse_return_pct": impulse_return_pct,

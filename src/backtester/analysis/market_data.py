@@ -11,20 +11,27 @@ import pandas as pd
 
 from backtester.analysis.minute_audit import Halt
 from backtester.analysis.sessions import regular_close_minute, us_equity_sessions
-from backtester.config import RunConfig
+from backtester.config import RunConfig, SetupsConfig
 
 OPEN = 570
 WINDOWS = (1, 5, 20, 30, 60)
 
 
 def history_sessions(config: RunConfig) -> int:
+    return setup_history_sessions(config.setups)
+
+
+def setup_history_sessions(setups: SetupsConfig) -> int:
     """Full lookbacks, including the close preceding the first true range."""
     lengths = [0]
-    cb, ep = config.setups.common_breakout, config.setups.episodic_pivot
+    cb, ep = setups.common_breakout, setups.episodic_pivot
     if cb.enabled:
         lengths.extend([cb.consolidation_max_days + max(5, cb.impulse_lookback_days), cb.trailing_ma_days])
         if cb.require_ma_alignment:
             lengths.extend(cb.ma_alignment_periods)
+            if cb.ma_alignment_mode == "rising_contact":
+                # The earliest consolidation candle needs its own complete moving average.
+                lengths.append(max(cb.ma_alignment_periods) + max(1, cb.consolidation_max_days - 1))
         if cb.min_3m_return_pct is not None:
             lengths.append(63)
     if ep.enabled:

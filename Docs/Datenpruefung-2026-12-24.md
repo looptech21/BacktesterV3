@@ -2,6 +2,8 @@
 
 24. Dezember 2026 · [Bisheriger Prüfstand](Sanierungsstand.md) · [Minutenvergleich](Minutendaten-2025.md) · [Strategieregeln](Strategieregeln-v3.md)
 
+Fortsetzung am 25. Dezember mit [Quellenvergleich, Referenzfällen und den beiden Strategievarianten aus WP7 bis WP9](Datenpruefung-2026-12-25.md).
+
 ## Entscheidung
 
 Von zwölf untersuchten Kombinationen aus Aktie und Strategie erfüllte nur TSLA mit Episodic Pivot die Datenanforderungen für den Pilotzeitraum. Der Lauf erzeugte 40 Setups und keine Ausführung. Die Datenübernahme und der Scan sind damit belegt. Für eine Strategieabnahme fehlen ausführbare Referenzfälle mit belastbaren Kursen und eine unabhängige Prüfung. Die Vergleichssperre bleibt bestehen.

@@ -164,6 +164,7 @@ class CommonBreakoutConfig(BaseModel):
     consolidation_low_tolerance_pct: float = 2.0
     require_tightening: bool = True
     require_ma_alignment: bool = True
+    ma_alignment_mode: Literal["minimum", "rising_contact"] = "minimum"
     ma_alignment_periods: list[int] = Field(default_factory=lambda: [20, 50])
     ma_alignment_tolerance_pct: float = 3.0
     require_volume_contraction: bool = True
@@ -188,6 +189,8 @@ class CommonBreakoutConfig(BaseModel):
             raise ValueError("Consolidation minimum cannot exceed maximum")
         if not self.ma_alignment_periods or min(self.ma_alignment_periods) < 1:
             raise ValueError("MA periods must be positive")
+        if self.ma_alignment_mode == "rising_contact" and not self.require_ma_alignment:
+            raise ValueError("Rising contact requires MA alignment")
         return self
 
     @field_validator("entry_ladder_minutes")
@@ -212,6 +215,7 @@ class EpisodicPivotConfig(BaseModel):
     min_gap_pct: float = 10.0
     min_opening_volume_ratio: float = Field(default=3.0, ge=0)
     opening_volume_window_minutes: int = Field(default=20, gt=0, lt=390)
+    opening_volume_mode: Literal["window_end", "by_deadline"] = "window_end"
     ah_pm_mode: Literal["off", "proxy", "full"] = "off"
     premarket_gate_source_mode: Literal["precomputed_preferred", "require_precomputed", "proxy_only"] = (
         "precomputed_preferred"
@@ -253,6 +257,8 @@ class EpisodicPivotConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_stop_multiples(self) -> EpisodicPivotConfig:
+        if self.opening_volume_mode == "by_deadline" and self.ah_pm_mode == "full":
+            raise ValueError("The opening volume deadline requires regular-session activation")
         if self.max_stop_multiple_hard < self.max_stop_multiple:
             raise ValueError("max_stop_multiple_hard must be >= max_stop_multiple")
         return self

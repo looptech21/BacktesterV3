@@ -31,6 +31,10 @@ def experiment_id(config: RunConfig) -> str:
         config_dump["data"].pop("quality_mode")
     if config.data.halts_file is None:
         config_dump["data"].pop("halts_file")
+    if config.setups.common_breakout.ma_alignment_mode == "minimum":
+        config_dump["setups"]["common_breakout"].pop("ma_alignment_mode")
+    if config.setups.episodic_pivot.opening_volume_mode == "window_end":
+        config_dump["setups"]["episodic_pivot"].pop("opening_volume_mode")
     normalized = canonical_json(config_dump)
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
 
@@ -56,7 +60,7 @@ def execution_evidence(
         "algorithm": config.runner.algorithm_file,
         "tickers": tickers,
         "rules": {
-            name: module.RULE_VERSION
+            name: module.rule_version(getattr(config.setups, name))
             for name, module in (("common_breakout", common_breakout), ("episodic_pivot", episodic_pivot))
             if getattr(config.setups, name).enabled
         },
