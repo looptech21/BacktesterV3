@@ -6,6 +6,8 @@ Die folgenden Gegenproben sind technisch reproduzierbare Diagnosen. Die Versions
 
 ## WP16 · Eine Quellenwahl ändert einen Einstieg
 
+Die anschliessende [Ursachenprüfung mit getrennten Eingriffen](WP16-Ursachenpruefung.md) ordnet die Nettodifferenz der einzelnen QBTS-Eröffnungsminute zu. Sie erklärt auch die Wirkung der fehlenden NVDA-Minuten auf das Journal. Die folgenden Zahlen dokumentieren weiterhin den ursprünglichen gemeinsamen Eingriff.
+
 Der Abruf über die verbundene Alpaca-Paper-Trading-Datenquelle am 29.12.2026 zwischen 15:35 und 15:38 UTC umfasste 42 Symbol-Tage mit unbereinigten SIP-Minuten, 325 QBTS-Einzelabschlüsse und 44 historische Quotes. Alle 181 erneut abgerufenen SIP-Kerzen vom 07.01. bis 31.07.2025 stimmen bei vier Preisnachkommastellen und Volumen mit dem [Bericht](https://chatgpt.com/share/6b33ba57-4b58-83eb-974d-21d7cd1c27db) überein. Die Vergleichsspalten der Primärprobe und von Syncster stammen aus dessen CSV. Die Primärprobe wurde zusätzlich gegen die sieben lokalen Monatsdateien geprüft.
 
 | Fälle | Vergleich mit SIP | Volumen gleich | OHLCV gleich |

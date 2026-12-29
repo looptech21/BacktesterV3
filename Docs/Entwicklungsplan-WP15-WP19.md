@@ -36,7 +36,7 @@ Die Versionen sind Ziele. Für jedes Paket sind Ausgangsbefund, Änderungen, Dat
 
 ## WP16 · Marktdatenvalidierung
 
-Die [Ergebnisse und offenen Prüfungen zu WP16 bis WP19](WP16-WP19-Arbeitsstand.md) enthalten Quellen, Befehle und Entscheidungskriterien.
+Die [Ergebnisse und offenen Prüfungen zu WP16 bis WP19](WP16-WP19-Arbeitsstand.md) enthalten Quellen, Befehle und Entscheidungskriterien. Die [getrennte Gegenprobe für QBTS und NVDA](WP16-Ursachenpruefung.md) untersucht die Ursachen der ersten Abweichungen.
 
 Historische SIP-Minuten und Transaktionen lesend abrufen. Quelle, Feed, Abfragezeit, Zeitbereich, Regel und Prüfsummen im lokalen Archiv speichern. Handelsminute und tatsächliche Verfügbarkeit getrennt halten. Keine rückwirkende Reparatur der Primärquelle.
 
