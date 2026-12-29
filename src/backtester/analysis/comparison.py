@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 from dataclasses import dataclass
 from datetime import date
 from typing import TYPE_CHECKING, Any
@@ -36,12 +37,32 @@ def _finite(value: Any) -> bool:
     return type(value) in (float, int) and math.isfinite(value)
 
 
+def _verified_basis(metrics: dict[str, Any]) -> bool:
+    evidence = metrics.get("comparison_evidence")
+    basis = metrics.get("comparison_basis")
+    if not isinstance(evidence, dict) or not isinstance(basis, dict):
+        return False
+    tickers = evidence.get("tickers")
+    digest = r"[a-f0-9]{64}"
+    return bool(
+        all(re.fullmatch(digest, str(evidence.get(key))) for key in ("source_sha256", "data_sha256"))
+        and re.fullmatch(r"(?:[^\s@]+@)?sha256:" + digest, str(evidence.get("image")))
+        and isinstance(tickers, list)
+        and tickers
+        and all(isinstance(t, str) and t.strip() for t in tickers)
+        and len(set(tickers)) == len(tickers)
+        and tickers == basis.get("universe")
+    )
+
+
 def _exclusion(run: RunSummary, metric: str) -> str:
     m = run.metrics or {}
     if run.status != "ok" or run.error:
         return run.error or run.status
     if m.get("quality_status") != "verified" or m.get("quality_reasons"):
         return " · ".join(m.get("quality_reasons") or []) or m.get("quality_status") or "Unverified historical run"
+    if not _verified_basis(m):
+        return "Missing or inconsistent execution evidence"
     if any(not _finite(m.get(k)) or m[k] <= 0 for k in ("num_fills", "num_closed_lots", "num_closed_positions")):
         return "No completed positions"
     if (

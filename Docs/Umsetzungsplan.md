@@ -1,5 +1,7 @@
 # BacktesterV3 – Sanierungs- und Entwicklungsplan
 
+Fortsetzung ab Alpha 2 · [Entwicklungsplan WP15–WP19](Entwicklungsplan-WP15-WP19.md) · [Technische Prüfung WP15](WP15-Abnahme.md)
+
 Stand 12. Dezember 2026 · Ausgangspunkt `feature/V2.6` auf `a33c623` · [Audit](Audit-2026-12-12/README.md) · [Arbeitsstand und Nachweise](Sanierungsstand.md) · [Regelblätter v3](Strategieregeln-v3.md)
 
 ## Ziel und Entscheidung

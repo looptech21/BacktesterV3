@@ -71,7 +71,8 @@ def _parse_ts(value: Any) -> datetime | None:
     if not text:
         return None
     try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
     except Exception:
         return None
 
@@ -258,7 +259,7 @@ def build_setup_decision_rows(
     candidates_by_fallback: dict[str, dict[str, Any]] = {}
     scanner_rejections: list[dict[str, Any]] = []
 
-    for event in setup_trace:
+    for index, event in enumerate(setup_trace):
         if not isinstance(event, dict):
             continue
         event_type = _norm_text(event.get("event_type")).lower()
@@ -306,7 +307,12 @@ def build_setup_decision_rows(
 
         if event_type == "candidate_created":
             candidate["created_count"] = int(candidate.get("created_count", 0)) + 1
-        elif event_type == "entry_submitted":
+        if event_type not in {"entry_submitted", "entry_rejected"}:
+            continue
+        key = (_parse_ts(event_ts) or datetime.min.replace(tzinfo=UTC), _safe_int(event.get("event_seq"), index), index)
+        if "last_action" not in candidate or key > candidate["last_action"][0]:
+            candidate["last_action"] = (key, event)
+        if event_type == "entry_submitted":
             candidate["submission_count"] = int(candidate.get("submission_count", 0)) + 1
         elif event_type == "entry_rejected":
             reason_code = _norm_text(event.get("reason_code")).upper()
@@ -379,15 +385,7 @@ def build_setup_decision_rows(
         ),
     ):
         rejection_events = list(candidate.get("rejection_events", []))
-        final_rejection: dict[str, Any] | None = None
-        for item in rejection_events:
-            if final_rejection is None:
-                final_rejection = item
-                continue
-            final_ts = _ts_text(final_rejection.get("event_ts_utc"))
-            cur_ts = _ts_text(item.get("event_ts_utc"))
-            if _pick_latest(final_ts, cur_ts) == cur_ts:
-                final_rejection = item
+        last_event = candidate.get("last_action", (None, {}))[1]
 
         entry_fill_count = int(candidate.get("entry_fill_count", 0))
         submission_count = int(candidate.get("submission_count", 0))
@@ -398,15 +396,11 @@ def build_setup_decision_rows(
             reason_code = ""
             reason_message = ""
             evidence: dict[str, Any] = {}
-        elif rejection_count > 0:
+        elif _norm_text(last_event.get("event_type")).lower() == "entry_rejected":
             status = "rejected"
-            reason_code = _norm_text((final_rejection or {}).get("reason_code")).upper()
-            reason_message = _norm_text((final_rejection or {}).get("message"))
-            evidence = (
-                (final_rejection or {}).get("evidence")
-                if isinstance((final_rejection or {}).get("evidence"), dict)
-                else {}
-            )
+            reason_code = _norm_text(last_event.get("reason_code")).upper()
+            reason_message = _norm_text(last_event.get("message"))
+            evidence = last_event["evidence"] if isinstance(last_event.get("evidence"), dict) else {}
         elif submission_count > 0:
             status = "submitted_unfilled"
             reason_code = "ENTRY_SUBMITTED_UNFILLED"
@@ -449,6 +443,7 @@ def build_setup_decision_rows(
                 "final_reason_group": _reason_group(reason_code),
                 "final_reason_message": reason_message,
                 "rejection_count": rejection_count,
+                "rejection_events": rejection_events,
                 "submission_count": submission_count,
                 "entry_fill_count": entry_fill_count,
                 "first_event_ts_utc": str(candidate.get("first_event_ts_utc", "")),

@@ -15,7 +15,7 @@ from backtester.analysis.sessions import regular_close_minute, us_equity_session
 from backtester.config import ExecutionConfig
 from backtester.engine.algorithm.policies import limit_entry
 from backtester.engine.data_converter import ConversionConfig, _prepare_frame, _symbol_stats
-from backtester.engine.historical import frozen_units, restore_units
+from backtester.engine.historical import frozen_units, nominal_closes, restore_units
 from backtester.engine.selected_minutes import sha256_file
 from backtester.engine.split_adjustments import load_split_events
 from backtester.engine.strategies.formation import HISTORY, measure
@@ -44,6 +44,7 @@ class Session:
     bars: dict
     complete: bool
     summary: tuple | None
+    nominal_close: float | None = None
 
     @property
     def end(self):
@@ -56,6 +57,7 @@ def read_sessions(symbol, days, scale, events, sources):
         FEED, Path(), Path(), [symbol], days[0], days[-1], "America/New_York", "09:30", "16:00", lean_feed_scope="rth"
     )
     groups = {}
+    nominal = {}
     for year in range(days[0].year, days[-1].year + 1):
         path = FEED / f"symbol={symbol}/year={year}.parquet"
         if not path.is_file():
@@ -67,6 +69,7 @@ def read_sessions(symbol, days, scale, events, sources):
         df = _prepare_frame(pd.read_parquet(path), cfg, symbol, year, 5, _symbol_stats())
         if df.empty:
             continue
+        nominal.update(nominal_closes(df, tuple(events)))
         restore_units(df, scale)
         df["end"] = df.available.dt.hour * 60 + df.available.dt.minute
         if (df.end % 5).any():
@@ -88,13 +91,15 @@ def read_sessions(symbol, days, scale, events, sources):
         if complete:
             _, h, low, c, vol = zip(*bars.values(), strict=True)
             summary = max(h), min(low), c[-1], sum(vol)
-        units = float(np.prod([e.ratio_new_over_old for e in events if e.ex_date > day]))
-        sessions.append(Session(day, units, bars, complete, summary))
+        units = float(np.prod([e.ratio_new_over_old for e in events if day < e.ex_date <= days[-1]]))
+        sessions.append(Session(day, units, bars, complete, summary, nominal.get(day)))
     return sessions
 
 
-def universe(high, low, close, volume, units):
-    if close[-1] * units < 5:
+def universe(high, low, close, volume, nominal_close):
+    if nominal_close is None:
+        return "missing_nominal_close"
+    if nominal_close < 5:
         return "price"
     if sum(c * v for c, v in zip(close[-20:], volume[-20:], strict=True)) / 20 < 1_000_000:
         return "adv"
@@ -142,7 +147,7 @@ def entry(session, level, limit, last):
     return {"status": "no_break"}
 
 
-def execution(sessions, idx, end, side):
+def execution(sessions, idx, end, side, *, legacy_open_slippage=False):
     """A market order submitted at the exchange close becomes a next-open fill."""
     i, minute = idx, end + 5
     session = sessions[i]
@@ -154,17 +159,18 @@ def execution(sessions, idx, end, side):
     if i >= len(sessions) or minute not in sessions[i].bars:
         return None
     opening, high, _, close, _ = sessions[i].bars[minute]
-    price = (opening if deferred else close) + side * SLIP * close
-    return i, minute, price, high, close * SLIP
+    reference = opening if deferred else close
+    slip = SLIP * (close if legacy_open_slippage else reference)
+    return i, minute, reference + side * slip, high, slip
 
 
 def fee(shares):
     return max(COSTS.min_commission, shares * COSTS.commission_per_share)
 
 
-def position(sessions, idx, order):
+def position(sessions, idx, order, *, legacy_open_slippage=False):
     """Replay the first eligible standalone opportunity. Never fabricate a missing mark."""
-    first = execution(sessions, idx, order["signal"], 1)
+    first = execution(sessions, idx, order["signal"], 1, legacy_open_slippage=legacy_open_slippage)
     if first is None:
         return dict(status="gap_at_buy")
     start, buy, price, high, slip = first
@@ -205,9 +211,12 @@ def position(sessions, idx, order):
             sale = remaining
             # The stop is tested before a pending reduction fills. A raised
             # stop is only effective from the following candle.
-            if i == start and minute == buy:
-                if price <= stop:
-                    reason = "entry_at_or_below_stop"
+            buying = i == start and minute == buy
+            if buying and price <= stop:
+                reason = "entry_at_or_below_stop"
+            elif buying and start == idx:
+                # The normal buy fills at the close. Its preceding low is unavailable for a stop.
+                continue
             elif bar[2] <= stop:
                 reason = "intraday_stop"
             elif i == len(sessions) - 1 and minute == session.end - 10:
@@ -233,7 +242,7 @@ def position(sessions, idx, order):
                     reason = "daily_ma_exit"
             if reason is None:
                 continue
-            fill = execution(sessions, i, minute, -1)
+            fill = execution(sessions, i, minute, -1, legacy_open_slippage=legacy_open_slippage)
             if fill is None:
                 return dict(**result, status="gap_at_sell")
             j, end, sell, _, slip = fill
@@ -295,7 +304,8 @@ def evaluate(symbol, period, sessions, states, coverage, decisions):
             coverage.append(row)
             if available >= HISTORY:
                 high, low, close, volume = map(list, zip(*(s.summary for s in sessions[i - HISTORY : i]), strict=True))
-                row["screening"] = universe(high, low, close, volume, sessions[i - 1].units)
+                row["nominal_close"] = sessions[i - 1].nominal_close
+                row["screening"] = universe(high, low, close, volume, row["nominal_close"])
                 if row["screening"] == "eligible":
                     formation = measure(high, low, close, volume)
                     row["masks"] = ",".join(map(str, formation.failures))
@@ -337,7 +347,9 @@ def study(output, lean_root):
         symbols = TICKERS if label in PERIODS else [k for k, v in selection[label].items() if v == "complete"]
         units = frozen_units(FEED, SPLIT_EVENTS_FILE, set(symbols), end)
         cohorts[label] = units
-        events = load_split_events(SPLIT_EVENTS_FILE, tickers=set(symbols), end_date=end)
+        events = load_split_events(
+            SPLIT_EVENTS_FILE, tickers=set(symbols), end_date=date.fromisoformat(units["horizon"])
+        )
         states = market_state(days, sources)
         coverage, decisions = [], []
         for symbol in symbols:
@@ -355,6 +367,7 @@ def study(output, lean_root):
         periods=PERIODS,
         quarters=QUARTERS,
         costs=COSTS.model_dump(),
+        deferred_slippage_basis="open",
         tickers=TICKERS,
     )
     (output / "sources.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")

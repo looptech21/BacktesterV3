@@ -59,6 +59,8 @@ Für den [UBER-Kontrollfall](Strategieabnahme-WP10.md) wurde die maximale Stop-D
 
 ## WP14 · Optionale Filterstudie
 
+Seit WP15 gilt für alle Profile dieselbe Dezimalrechnung für die Verengung. Gleiche Spannen scheitern auch bei anderer Aktienstückelung. Für die [Gegenprobe WP17](WP17-Versuchsplan.md) darf ausschliesslich die Kontrolle der Filterstudie mit `confirm_close=true` wiederholt werden. Sie erhält die eigene Regelversion `common_breakout_wp17_control_high_20_close`. Die 26 WP14-Varianten und die Vorgaben der Anwendung bleiben gleich.
+
 Im [Versuch](WP14-Versuchsplan.md) gilt für sämtliche Filter derselbe Ausbruch über das Hoch der letzten 20 abgeschlossenen Sitzungen und die erste vollständige Fünfminutenkerze. `formation_profile=legacy` bleibt die Vorgabe. Bei diesem historischen Profil ersetzt `high_20` die Formation weiterhin vollständig.
 
 Für den isolierten Vergleich im Szenarioeditor auf `rising_contact`, SMA [10, 20], Einstieg [5] und `high_20` stellen. `control` lässt alle Formationen durch. `only_…` misst eine Eigenschaft am letzten Höchststand in 60 Sitzungen. `wp9` durchsucht die ursprünglichen Längen. `without_…` lässt jeweils eine Anforderung weg und wiederholt die Suche. `trend` und `compression` sind zwei feste Kombinationen. Alle neuen Profile benötigen 123 vollständige Vortage. Von diesen lässt nur `wp9` zusätzlich den Vergleich mit `opening` oder `base` zu. Die [Auswertung](WP14-Breakout-Filteranalyse.md) beschreibt Messung und Grenzen. Die Standardstrategie bleibt unverändert.

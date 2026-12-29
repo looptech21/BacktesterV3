@@ -202,8 +202,10 @@ class CommonBreakoutConfig(BaseModel):
         if self.formation_profile != "legacy":
             if self.formation_profile != "wp9" and self.breakout_level_mode != "high_20":
                 raise ValueError("WP14 filter comparisons require high_20")
-            if self.entry_ladder_minutes != [5] or self.confirm_close or self.reentry_after_stop:
-                raise ValueError("WP14 requires the [5] entry ladder, high confirmation and no re-entry")
+            if self.entry_ladder_minutes != [5] or self.reentry_after_stop:
+                raise ValueError("WP14 requires the [5] entry ladder and no re-entry")
+            if self.confirm_close and self.formation_profile != "control":
+                raise ValueError("WP14 uses high confirmation. WP17 permits close confirmation only on control.")
             if self.ma_alignment_mode != "rising_contact" or self.ma_alignment_periods != [10, 20]:
                 raise ValueError("WP14 requires rising_contact with SMA periods [10, 20]")
             # Fixed comparisons must not silently ignore edited formation parameters.

@@ -400,6 +400,8 @@ def run_pipeline(
         if status != "ok":
             metrics.update(quality_status="invalid", quality_reasons=[failure or status])
         metrics["comparison_evidence"] = {k: evidence[k] for k in ("source_sha256", "data_sha256", "image", "tickers")}
+        if metrics.get("comparison_basis"):
+            metrics["comparison_basis"]["universe"] = list(tickers)
         if any(s.stage == "metrics" for s in stages):
             write_json(run_dir / "metrics_summary.json", metrics)
         manifest = _build_manifest(

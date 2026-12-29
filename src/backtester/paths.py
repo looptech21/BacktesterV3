@@ -38,6 +38,17 @@ def host_path(path: Path | str) -> Path:
 
 
 def is_frozen_dataset_path(path: Path | str) -> bool:
+    """Recognise prepared builds even when the user relocates or renames the root."""
     target = host_path(path)
-    # Also cover relocated copies and symlinks to the prepared dataset.
-    return any(Path(part) == Path(_DATASET) for part in target.parts + target.resolve().parts)
+    for location in (target, target.resolve()):
+        # Keep the known name as a fail-closed guard when the manifest is missing.
+        if any(Path(part) == Path(_DATASET) for part in location.parts):
+            return True
+        for part in (location, *location.parents):
+            if part.name == "bars":
+                root = part.parent
+                if (root / "manifests/build_manifest.json").exists() or (root / "indicators_daily").is_dir():
+                    return True
+        if (location / "manifests/build_manifest.json").exists():
+            return True
+    return False

@@ -9,7 +9,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 from backtester.engine.selected_minutes import sha256_file
-from backtester.engine.split_adjustments import load_split_events
+from backtester.engine.split_adjustments import SplitEvent, load_split_events
 
 # The original Linux manifest recorded size and mtime only. Pin the verified archive
 # for this release so a relocated copy is independent of host timestamp precision.
@@ -19,11 +19,20 @@ _ARCHIVES = {_ORIGINAL_BUILD: "abd0d4e907dcfa0332d3e7c96c4a74d5eb30c516ba9fe0d29
 
 def frozen_units(root: Path, archive: Path, tickers: set[str], end: date) -> dict:
     """Translate the frozen build's units to end-of-run units before LEAN rounding."""
-    manifest = json.loads((root.parent.parent / "manifests/build_manifest.json").read_bytes())
+    manifests = root.parent.parent / "manifests"
+    if (manifests / "selected_minutes.json").exists():
+        raise ValueError("Conflicting prepared and selected raw minute manifests")
+    manifest = json.loads((manifests / "build_manifest.json").read_bytes())
+    if not isinstance(manifest, dict):
+        raise ValueError("Invalid build manifest")
     horizon = date.fromisoformat(manifest["split_horizon_end_date"])
     if end > horizon:
         raise ValueError(f"Requested end exceeds build horizon {horizon}")
-    expected = _ARCHIVES.get(manifest.get("config_fingerprint")) or manifest.get("split_events_sha256")
+    pinned = _ARCHIVES.get(manifest.get("config_fingerprint"))
+    declared = manifest.get("split_events_sha256")
+    if pinned and declared and pinned != declared:
+        raise ValueError("Conflicting split archive digests")
+    expected = pinned or declared
     if not expected or not archive.is_file() or sha256_file(archive) != expected:
         raise ValueError("Frozen price units require the verified split archive used at build time")
     events = load_split_events(archive, tickers=tickers, end_date=horizon)
@@ -40,6 +49,19 @@ def frozen_units(root: Path, archive: Path, tickers: set[str], end: date) -> dic
             raise ValueError(f"{symbol}: invalid price basis")
         scales[symbol] = scale
     return {"horizon": str(horizon), "archive_sha256": expected, "price_scale": scales}
+
+
+def nominal_closes(frame, changes: tuple[SplitEvent, ...]) -> dict[date, float]:
+    """Recover the then-current share price directly from each unrounded source close.
+
+    For a frozen build, changes extends to the build horizon, irrespective of
+    experiment end. For raw inputs the source already quotes nominal prices.
+    """
+    closes = frame.loc[frame.regular].groupby("trading_day").close.last()
+    return {
+        day: float(price) * math.prod(s.ratio_new_over_old for s in changes if s.ex_date > day)
+        for day, price in closes.items()
+    }
 
 
 def restore_units(frame, scale: float) -> None:

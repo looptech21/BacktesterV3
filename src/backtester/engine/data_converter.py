@@ -376,8 +376,12 @@ def _quality_report(cfg: ConversionConfig, symbols: set[str], files: list[Path],
                     )
         build = manifests / "build_manifest.json"
         selected = manifests / "selected_minutes.json"
-        if build.exists() or is_frozen_dataset_path(cfg.parquet_root):
+        if is_frozen_dataset_path(cfg.parquet_root):
+            if selected.exists():
+                raise ValueError("Conflicting prepared and selected raw minute manifests")
             manifest = json.loads(build.read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict):
+                raise ValueError("Invalid build manifest")
             quality["build_manifest_sha256"] = sha256_file(build)
             horizon = date.fromisoformat(manifest["split_horizon_end_date"])
             quality["build_horizon"] = horizon.isoformat()

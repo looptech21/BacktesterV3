@@ -23,7 +23,7 @@ from backtester.engine.data_converter import (
     _symbol_year_files,
     source_interval_minutes,
 )
-from backtester.engine.historical import frozen_units, read_listings, restore_units
+from backtester.engine.historical import frozen_units, nominal_closes, read_listings, restore_units
 from backtester.engine.selected_minutes import sha256_file
 from backtester.engine.split_adjustments import SplitEvent, apply_backward_split_adjustments, load_split_events
 from backtester.paths import is_frozen_dataset_path
@@ -111,6 +111,7 @@ def _inspect_file(
     halts: tuple[Halt, ...],
     scale: float,
     opening_window: int,
+    source_splits: tuple[SplitEvent, ...],
 ) -> tuple[list[dict], dict, str | None, str | None]:
     # Only compact daily summaries are cached. Every request hashes the file, even on a cache hit.
     payload = path.read_bytes()
@@ -132,6 +133,7 @@ def _inspect_file(
     df = _prepare_frame(raw, cfg, symbol, year, step, _symbol_stats())
     if df.empty:
         return [], {}, None, None
+    nominal = nominal_closes(df, source_splits)
     restore_units(df, scale)
     if events:
         df, _adjusted, _count = apply_backward_split_adjustments(
@@ -150,6 +152,8 @@ def _inspect_file(
     first = actual.iloc[0].tz_convert("UTC").isoformat() if len(actual) else None
     last = actual.iloc[-1].tz_convert("UTC").isoformat() if len(actual) else None
     daily = _aggregate(df)
+    for day, values in daily.items():
+        values["nominal_close"] = nominal[day]
     if opening_window:
         minute = df.source_start.dt.hour * 60 + df.source_start.dt.minute - 570
         opening = df[df.regular & (minute < opening_window)]
@@ -174,7 +178,8 @@ def check_scenarios(scenarios: list[tuple[str, dict, RunConfig]]) -> list[tuple[
             config.execution.order_session_scope,
             config.execution.exit_session_scope,
             tuple(
-                (setup.ma_exit_execution, tuple(setup.entry_ladder_minutes)) if setup.enabled else None
+                (setup.ma_exit_execution, tuple(setup.entry_ladder_minutes), setup.reentry_after_stop)
+                if setup.enabled else None
                 for setup in (cb, ep)
             ),
             ep.opening_volume_window_minutes if ep.enabled else None,
@@ -252,20 +257,26 @@ def _inspect(config: RunConfig, cfg: ConversionConfig, report: dict) -> None:
         path = config.data.halts_file
         report["files"][str(path.resolve())] = sha256_file(path)
         halts = read_halts(path, cfg.tickers)
+    report["split_adjusted_source"] = is_frozen_dataset_path(cfg.parquet_root)
+    horizon = cfg.end_date
+    if report["split_adjusted_source"]:
+        if cfg.split_adjustment_mode != "none":
+            raise ValueError("Cannot apply a second split adjustment to a prepared build")
+        report["price_units"] = frozen_units(cfg.parquet_root, cfg.split_events_file, set(cfg.tickers), cfg.end_date)
+        horizon = date.fromisoformat(report["price_units"]["horizon"])
     events = {}
     if cfg.split_events_file.is_file():
         digest = sha256_file(cfg.split_events_file)
         report["files"][str(cfg.split_events_file.resolve())] = digest
         if selected and selected.get("split_events_sha256") != digest:
             errors.append("Split source differs from selected minute manifest")
-        events = load_split_events(cfg.split_events_file, tickers=set(cfg.tickers), end_date=cfg.end_date)
+        if report["split_adjusted_source"] and digest != report["price_units"]["archive_sha256"]:
+            raise ValueError("Split archive changed during preflight")
+        events = load_split_events(cfg.split_events_file, tickers=set(cfg.tickers), end_date=horizon)
     elif cfg.split_adjustment_mode != "none":
         errors.append("Missing split source")
     else:
         restricted.append("No split archive available for cross-check")
-    report["split_adjusted_source"] = is_frozen_dataset_path(cfg.parquet_root)
-    if report["split_adjusted_source"]:
-        report["price_units"] = frozen_units(cfg.parquet_root, cfg.split_events_file, set(cfg.tickers), cfg.end_date)
     ep = config.setups.episodic_pivot
     opening = ep.opening_volume_window_minutes if ep.enabled and ep.opening_volume_basis == "same_window" else 0
     for key, name in (
@@ -275,7 +286,7 @@ def _inspect(config: RunConfig, cfg: ConversionConfig, report: dict) -> None:
         if key in meta:
             report["files"][str((cfg.parquet_root.parent.parent / "manifests" / name).resolve())] = meta[key]
     for sym in cfg.tickers:
-        splits = tuple(e for e in events.get(sym, []) if start <= e.ex_date)
+        splits = tuple(e for e in events.get(sym, []) if start <= e.ex_date <= cfg.end_date)
         adjusted = report["split_adjusted_source"] or cfg.split_adjustment_mode == "splits_backward"
         if adjusted and len({e.ex_date for e in splits}) != len(splits):
             errors.append(f"{sym}: ambiguous split history")
@@ -319,6 +330,7 @@ def _inspect(config: RunConfig, cfg: ConversionConfig, report: dict) -> None:
                     tuple(halts.get(sym, [])),
                     report.get("price_units", {}).get("price_scale", {}).get(sym, 1),
                     opening,
+                    tuple(events.get(sym, ())) if report["split_adjusted_source"] else (),
                 )
                 rows.update({day["date"]: day for day in days})
                 daily.update(bars)
@@ -355,6 +367,7 @@ def _inspect(config: RunConfig, cfg: ConversionConfig, report: dict) -> None:
             )
         history = [{"trading_day": str(d), **daily[d]} for d in prior if d in daily]
         report["history"][sym] = history
+        summary["nominal_closes"] = {str(d): daily[d]["nominal_close"] for d in evaluation if d in daily}
         summary["warmup_sessions"] = len(history)
         if config.use_warmup and len(history) < required:
             restricted.append(f"{sym}: only {len(history)}/{required} warm-up sessions available")

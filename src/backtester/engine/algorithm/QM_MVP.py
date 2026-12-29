@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from backtester.analysis.market_data import history_dates
 from backtester.analysis.sessions import us_equity_sessions
 from backtester.config import RunConfig
 from backtester.engine.algorithm.execution import install_cost_models, order_status, snapshot_event, utc_iso
@@ -243,6 +244,7 @@ class QM_MVP(QCAlgorithm):
         self.symbol_map: dict[str, Any] = {}
         preflight = json.loads(Path("/Lean/Results/data_quality.json").read_bytes())["preflight"]
         self.listing_history = preflight.get("listings")
+        self.nominal_closes = {s: item["nominal_closes"] for s, item in preflight["symbols"].items()}
         self.unit_changes = {
             ticker: item["splits"] for ticker, item in preflight["symbols"].items() if item.get("adjusted_units")
         }
@@ -282,7 +284,9 @@ class QM_MVP(QCAlgorithm):
 
         self.daily_history: dict[str, pd.DataFrame] = {
             t: pd.DataFrame(
-                columns=["ticker", "trading_day", "open", "high", "low", "close", "volume", "opening_volume"]
+                columns=[
+                    "ticker", "trading_day", "open", "high", "low", "close", "volume", "opening_volume", "nominal_close"
+                ]
             )
             for t in self.tickers
         }
@@ -738,6 +742,7 @@ class QM_MVP(QCAlgorithm):
     def _trace_setup_event(self, event_type: str, **payload: Any) -> None:
         event = {
             "event_type": event_type,
+            "event_seq": len(self.setup_trace_events) + 1,
             "event_ts_utc": str(getattr(self, "UtcTime", datetime.now(UTC))),
             "event_ts_est": str(getattr(self, "Time", datetime.now(UTC))),
         }
@@ -798,7 +803,14 @@ class QM_MVP(QCAlgorithm):
         min_adv = filters.get("min_avg_dollar_vol_20")
         factor = share_factor(getattr(self, "unit_changes", {}).get(ticker, []), day)
         adjusted_close = close_value
-        close_value = float(Fraction(str(close_value)) * Fraction(str(factor)))
+        if "nominal_close" in hist and not hist.empty:
+            last = hist.iloc[-1]
+            if pd.Timestamp(last.trading_day).date() != day or pd.isna(last.nominal_close):
+                return False, "UNIVERSE_NOMINAL_CLOSE_MISSING", {"scan_day": str(day)}
+            close_value = float(last.nominal_close)
+        else:
+            # Legacy in-memory histories have no source-price column.
+            close_value = float(Fraction(str(close_value)) * Fraction(str(factor)))
 
         evidence: dict[str, Any] = {
             "symbol": ticker,
@@ -1000,9 +1012,18 @@ class QM_MVP(QCAlgorithm):
         basis = intent.metadata.get("opening_volume_basis", "daily")
         if basis == "same_window":
             prior = self._daily_history_before(ticker, now_est.date()).tail(20)
-            if len(prior) != 20 or "opening_volume" not in prior or prior.opening_volume.isna().any():
-                return {"status": "fail", "code": "EP_WINDOW_HISTORY_MISSING", "message": "Incomplete opening history"}
-            adv20 = float(prior.opening_volume.mean())
+            expected = history_dates(now_est.date(), 20)
+            observed_days = tuple(pd.to_datetime(prior.trading_day).dt.date)
+            volumes = pd.to_numeric(prior.reindex(columns=["opening_volume"]).opening_volume, errors="coerce")
+            valid = set(pd.to_datetime(prior.loc[volumes.ge(0) & volumes.lt(float("inf")), "trading_day"]).dt.date)
+            if len(expected) != 20 or observed_days != expected or valid != set(expected):
+                return {
+                    "status": "fail",
+                    "code": "EP_WINDOW_HISTORY_MISSING",
+                    "message": "Incomplete opening history",
+                    "evidence": {"missing_sessions": [str(d) for d in expected if d not in valid]},
+                }
+            adv20 = float(volumes.mean())
         else:
             adv20 = self._adv20_volume(ticker, now_est.date())
         if adv20 is None or adv20 <= 0:
@@ -1357,6 +1378,9 @@ class QM_MVP(QCAlgorithm):
             "close": float(bar.Close),
             "volume": float(bar.Volume),
         }
+        if hasattr(self, "nominal_closes"):
+            # Only consume the value corresponding to the just completed LEAN session.
+            row["nominal_close"] = self.nominal_closes[ticker].get(str(day))
         opening = getattr(self, "opening_context_by_ticker", {}).get(ticker, {})
         if opening.get("day") == day:
             minutes = self.run_config.setups.episodic_pivot.opening_volume_window_minutes
@@ -1679,6 +1703,17 @@ class QM_MVP(QCAlgorithm):
         elif unfilled and lot_id not in self.positions_by_lot:
             self.submitted_lot_ids.discard(lot_id)
         if status != "filled":
+            if meta.get("role") == "entry" and hasattr(self, "setup_trace_events"):
+                self._trace_setup_event(
+                    "entry_rejected",
+                    symbol=meta["symbol"],
+                    setup_type=meta.get("setup_type"),
+                    setup_lot_id=lot_id,
+                    trade_day=meta.get("trade_day"),
+                    entry_stage=meta.get("entry_stage"),
+                    reason_code=f"ENTRY_ORDER_{status.upper()}",
+                    evidence={"order_id": meta.get("order_id"), "order_status": status},
+                )
             key = "orders_canceled" if status == "canceled" else "orders_rejected"
             self.runtime_debug[key] = self.runtime_debug.get(key, 0) + 1
 

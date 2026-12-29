@@ -14,7 +14,7 @@ import pandas as pd
 
 from backtester.analysis.market_data import history_dates
 from backtester.engine.strategies.base import SetupAdapter, ensure_daily_history_columns
-from backtester.engine.strategies.formation import BITS, HISTORY, FormationProfile, measure
+from backtester.engine.strategies.formation import BITS, HISTORY, FormationProfile, measure, tightening
 from backtester.models import DailyScanContext, SetupSignal
 
 RULE_VERSION = "common_breakout_v3_reference"
@@ -29,6 +29,8 @@ def rule_version(settings) -> str:
         name += "_base"
     if settings.formation_profile != "legacy":
         name = f"common_breakout_wp14_{settings.formation_profile}_{settings.breakout_level_mode}"
+    if settings.formation_profile == "control" and settings.confirm_close:
+        name = "common_breakout_wp17_control_high_20"
     if settings.confirm_close:
         name += "_close"
     if not settings.partial_exit_enabled:
@@ -219,9 +221,10 @@ class CommonBreakoutAdapter(SetupAdapter):
                 mid = cons_len // 2
                 first_half = consolidation.iloc[:mid]
                 second_half = consolidation.iloc[mid:]
-                first_range = float(first_half["high"].max()) - float(first_half["low"].min())
-                second_range = float(second_half["high"].max()) - float(second_half["low"].min())
-                if second_range >= first_range:
+                if not tightening(
+                    first_half["high"].max(), first_half["low"].min(),
+                    second_half["high"].max(), second_half["low"].min(),
+                ):
                     continue
 
             # The historical reference is a one-sided floor, with no upper bound.

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
+from backtester.analysis.market_data import history_dates
 from backtester.config import EpisodicPivotConfig, ExecutionConfig
 from backtester.engine.algorithm.exit_engine import PositionSnapshot, evaluate_partial_exit
 from backtester.engine.algorithm.policies import limit_entry
@@ -125,7 +126,7 @@ def test_pivot_uses_complete_matching_windows_only():
     a.daily_history = {
         "ABC": pd.DataFrame(
             {
-                "trading_day": pd.bdate_range(end="2025-06-03", periods=21).date,
+                "trading_day": [*history_dates(date(2025, 6, 3), 20), date(2025, 6, 3)],
                 "close": 10,
                 "opening_volume": [100] * 20 + [1e7],
                 "volume": 1000,

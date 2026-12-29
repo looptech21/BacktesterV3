@@ -102,9 +102,12 @@ def test_report_missing_corrupt_and_manifest_horizon(tmp_path: Path) -> None:
     manifest = tmp_path / "manifests/build_manifest.json"
     manifest.parent.mkdir()
     manifest.write_text(json.dumps({"split_horizon_end_date": "2025-07-14"}))
+    with pytest.raises(ValueError, match="horizon"):
+        converter.convert_parquet_to_lean(cfg)
+    manifest.unlink()
     quality = converter.convert_parquet_to_lean(cfg).quality
     errors = " ".join(quality["errors"])
-    assert "horizon" in errors and "MSFT" in errors and "FFAI" in errors
+    assert "MSFT" in errors and "FFAI" in errors
     assert quality["symbols"]["FFAI"]["missing_years"] == [2025]
     assert "QBTS" in quality["last_real_bar_utc"] and "MSFT" not in quality["last_real_bar_utc"]
 

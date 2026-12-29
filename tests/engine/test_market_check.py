@@ -153,6 +153,7 @@ def test_history_is_regular_only_and_ignores_future_values(tmp_path):
         "high": 6,
         "low": 4,
         "close": 5,
+        "nominal_close": 5,
         "volume": 39000,
     }
     frame.loc[len(df) - 1, "high"] = 500

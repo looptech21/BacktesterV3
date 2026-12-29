@@ -53,9 +53,28 @@ def test_next_candle_and_nonpositive_fill_risk():
 def test_preclose_and_close_execute_differently():
     sessions = sample()
     sessions[3].bars[575] = [85.25, 85.3, 84, 84.4, 2000]
-    assert execution(sessions, 2, 775, -1)[:3] == pytest.approx((3, 575, 85.2078))
+    assert execution(sessions, 2, 775, -1)[:3] == pytest.approx((3, 575, 85.25 * 0.9995))
     assert execution(sessions, 2, 780, -1)[:3] == pytest.approx((3, 575, 84.4 * 0.9995))
     assert execution(sessions, 2, 770, -1)[:3] == pytest.approx((2, 775, 99.95))
+
+
+def test_first_low_only_after_an_open_fill():
+    first, later = sample()[:2]
+    first.bars[955] = [100, 103, 100, 102, 10000]
+    later.bars[575] = [103, 107, 95, 97, 10000]
+    later.bars[580] = [102, 104, 102, 103, 10000]
+    order = entry(first, 101, 4, False)
+    assert (order["signal"], order["stop"], order["shares"]) == (955, 99, 97)
+    legacy = position([first, later], 0, order, legacy_open_slippage=True)
+    assert legacy["net"] == pytest.approx(-11.70)
+    actual = position([first, later], 0, order)
+    assert (actual["reason"], actual["exit"]) == ("intraday_stop", 580)
+    assert actual["net"] == pytest.approx((103 * 0.9995 - 103 * 1.0005) * 97 - 2)
+    later.bars[575][3] = 106
+    assert position([first, later], 0, order) == actual
+    first.bars[585] = [103, 107, 95, 103, 10000]
+    normal = position([first, later], 0, dict(order, signal=580))
+    assert normal["exit"] == 595  # 09:50 low, next close. Ignore the 09:45 pre-fill low.
 
 
 def test_partial_stop_and_terminal_sale():

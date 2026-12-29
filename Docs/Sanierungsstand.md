@@ -1,5 +1,7 @@
 # Sanierung und Validierung von BacktesterV3
 
+[WP15 bis WP19](Entwicklungsplan-WP15-WP19.md) führen die Arbeit nach Alpha 2 fort. Die [technische Selbstprüfung von WP15](WP15-Abnahme.md) trennt Regressionsfälle, Wiederholung der Einzelstudie und tatsächliche LEAN-Läufe.
+
 Die [WP14-Filterstudie](WP14-Breakout-Filteranalyse.md) ergänzt die Diagnosen zur Breakout-Formation. Sie enthält einen [vorab festgelegten Versuchsplan](WP14-Versuchsplan.md), die Wiederholungsbefehle und die Grenzen der historischen Auswahl. M4 und die Freigabe für Compare bleiben offen.
 
 Fortsetzung vom 24. Dezember 2026 · [Datenprüfung, Strategievorlauf und Pilot auf festen Aktienlisten](Datenpruefung-2026-12-24.md)

@@ -36,6 +36,10 @@ def config_for(root, quarter, symbols, variant):
     level = variant if variant in ("opening", "base") else "high_20"
     profile = variant if level == "high_20" else "wp9"
     config = settings(symbols, *QUARTERS[quarter], FEED, level).model_dump()
+    # WP17 diagnostic only. Preserve the original pre-registered WP14 matrix.
+    if variant == "control_close":
+        config["setups"]["common_breakout"]["confirm_close"] = True
+        profile = "control"
     config["setups"]["common_breakout"]["formation_profile"] = profile
     config["run_name"] = f"wp14_{quarter}_{variant}"
     config["data"]["cache_root"] = root / "cache"
@@ -145,7 +149,7 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--quarters", nargs="+", choices=QUARTERS, default=list(QUARTERS))
-    parser.add_argument("--variants", nargs="+", choices=VARIANTS, default=VARIANTS)
+    parser.add_argument("--variants", nargs="+", choices=(*VARIANTS, "control_close"), default=VARIANTS)
     parser.add_argument("--verify", action="store_true")
     args = parser.parse_args()
     run(args.root, args.quarters, args.variants, args.jobs, args.verify)

@@ -63,10 +63,15 @@ class Formation:
         return next((n for n, failed in zip(LENGTHS, self.failures, strict=True) if not failed & ~ignore), None)
 
 
+def tightening(h1: float, l1: float, h2: float, l2: float) -> bool:
+    """Compare the two ranges in decimal price units. Equal ranges never qualify."""
+    return Decimal(str(h2)) - Decimal(str(l2)) < Decimal(str(h1)) - Decimal(str(l1))
+
+
 def measure(high, low, close, volume) -> Formation:
     """Reproduce WP9 thresholds on all bases and measure single filters at a fixed prior peak.
 
-    Use the legacy float comparisons for depth, lows, ranges and volume.
+    Use the legacy float comparisons for depth, lows and volume.
     For contact, impulse and three-month performance WP9 uses decimal prices.
     """
     if any(len(series) != HISTORY for series in (high, low, close, volume)):
@@ -110,7 +115,7 @@ def measure(high, low, close, volume) -> Formation:
             failed |= BITS["depth"]
         if l2 < l1 * 0.98:
             failed |= BITS["lows"]
-        if h2 - l2 >= h1 - l1:
+        if not tightening(h1, l1, h2, l2):
             failed |= BITS["tightening"]
         before = sum(volume[-n - 63 : -n]) / 63
         if before > 0 and sum(volume[-n:]) / n / before > 0.7:

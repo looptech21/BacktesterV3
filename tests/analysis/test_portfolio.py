@@ -159,7 +159,16 @@ def test_comparison_excludes_unfit_and_links_chart_to_rank(tmp_path):
     def run(i, status="ok", **overrides):
         _report(tmp_path, MARKS[:-1] + [("2024-03-13T20:00", 100 + i)])
         values = _metrics(tmp_path, [LOTS[0], dict(LOTS[1], pnl_net=10 + i)])
-        values.update(quality_status="verified", quality_reasons=[])
+        values.update(
+            quality_status="verified",
+            quality_reasons=[],
+            comparison_evidence={
+                "source_sha256": "a" * 64,
+                "data_sha256": "b" * 64,
+                "tickers": ["AAPL"],
+                "image": "quantconnect/lean@sha256:" + "c" * 64,
+            },
+        )
         values.update(overrides)
         return RunSummary(i, "same_name", "exp", status, "", f"2024-04-{30 - i:02}", metrics=values)
 
@@ -197,10 +206,18 @@ def test_comparison_excludes_unfit_and_links_chart_to_rank(tmp_path):
     assert [r.id for r in compare_runs([split, runs[0]]).ranked] == [1, 21]
     different = run(22)
     different.metrics["comparison_basis"]["universe"] = ["MSFT"]
+    assert not compare_runs([different]).ranked
+    different.metrics["comparison_evidence"]["tickers"] = ["MSFT"]
     mixed = compare_runs([runs[0], different])
     assert not mixed.ranked
     assert len(mixed.groups) == 2
     assert len(compare_runs([runs[0], different], group=next(iter(mixed.groups))).ranked) == 1
+
+    for key in ("source_sha256", "data_sha256", "tickers", "image"):
+        incomplete = run(23)
+        incomplete.metrics["comparison_evidence"].pop(key)
+        assert not compare_runs([incomplete]).ranked
+    assert not compare_runs([run(24, comparison_evidence=None), run(25, comparison_evidence=None)]).ranked
 
 
 def test_results_reload_fills_and_open_lots_without_modification(tmp_path):
