@@ -24,6 +24,14 @@ class Halt:
     reason: str
 
 
+# NYSE MWCB Working Group report pp. 5–6, Eastern time. Only fully paused bars
+# are excused. Keep both partial boundary minutes and all contradictory trades.
+MARKET_HALTS = tuple(
+    Halt(pd.Timestamp(start, tz=NY), pd.Timestamp(start, tz=NY) + pd.Timedelta(minutes=15), "MWCB-L1")
+    for start in ("2020-03-09 09:34:13", "2020-03-12 09:35:44", "2020-03-16 09:30:01", "2020-03-18 12:56:17")
+)
+
+
 def read_halts(path: Path, symbols: list[str]) -> dict[str, list[Halt]]:
     """Quant-Lodge CSV. Only actual trading resumption can explain a closed interval."""
     result = {symbol: [] for symbol in symbols}
@@ -34,13 +42,14 @@ def read_halts(path: Path, symbols: list[str]) -> dict[str, list[Halt]]:
             raise ValueError("Missing trading halt columns")
         for row in rows:
             symbol = row["symbol"]
-            if symbol not in result or not row["resume_trade_time"] or not row["resume_date"]:
+            if (symbol not in result and symbol != "*") or not row["resume_trade_time"] or not row["resume_date"]:
                 continue
             start = pd.Timestamp(f"{row['halt_date']} {row['halt_time']}", tz=NY)
             resume = pd.Timestamp(f"{row['resume_date']} {row['resume_trade_time']}", tz=NY)
             if not row["halt_time"] or not row["halt_date"] or not start < resume:
                 raise ValueError(f"Invalid halt interval for {symbol}")
-            result[symbol].append(Halt(start, resume, row["reason_code"]))
+            for ticker in result if symbol == "*" else [symbol]:
+                result[ticker].append(Halt(start, resume, row["reason_code"]))
     return result
 
 
@@ -147,7 +156,7 @@ def audit_symbol(
 
     paused = pd.Series(False, index=grid)
     events = []
-    for halt in halts:
+    for halt in dict.fromkeys([*MARKET_HALTS, *halts]):
         full = (grid >= halt.start) & (grid + MINUTE <= halt.resume)
         if full.any():
             paused |= full

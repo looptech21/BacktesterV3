@@ -134,7 +134,7 @@ class TradeInspectionPanel:
                     ui.label("Exit execution").classes("text-sm uppercase tracking-wide text-slate-500")
                     self._exit_chart = LightweightCandleChart(height=360)
 
-    def set_context(self, run_config: dict[str, Any]) -> None:
+    def set_context(self, run_config: dict[str, Any], price_scales: dict[str, float] | None = None) -> None:
         """Start a new run with its own feed. The journal owns lot selection."""
         self.set_active_trade(None)
         self._run_config = run_config or {}
@@ -145,6 +145,7 @@ class TradeInspectionPanel:
         adjustment = _run_split_adjustment_params(self._run_config)
         split_mode, split_events_file, split_adjust_volume, split_end_date, split_timezone = adjustment
         self.market_data.configure_split_adjustment(
+            price_scales=price_scales,
             mode=split_mode,
             split_events_file=split_events_file,
             adjust_volume=split_adjust_volume,

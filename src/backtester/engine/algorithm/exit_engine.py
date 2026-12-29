@@ -94,6 +94,12 @@ def _is_open_window(now_est: datetime) -> bool:
     return now_est.hour == 9 and 30 <= now_est.minute <= 35
 
 
+def reached_two_r(entry: float, initial_stop: float, close: float) -> bool:
+    """Only a completed regular close may arm protection for the following session."""
+    price, stop, last = (Decimal(str(value)) for value in (entry, initial_stop, close))
+    return price > stop > 0 and last >= price + 2 * (price - stop)
+
+
 def evaluate_partial_exit(
     position: PositionSnapshot,
     now_est: datetime,
@@ -102,10 +108,12 @@ def evaluate_partial_exit(
     now_utc: datetime | None = None,
     close_window: bool | None = None,
     bar_step_minutes: int = 1,
+    share_units: int = 1,
 ) -> OrderIntent | None:
-    if position.qty_open <= 1:
+    nominal = position.qty_open // share_units
+    if nominal <= 1:
         return None
-    if position.setup_type != "common_breakout":
+    if position.setup_type != "common_breakout" or not getattr(config, "partial_exit_enabled", True):
         return None
     if position.partial_done:
         return None
@@ -125,9 +133,7 @@ def evaluate_partial_exit(
         if not close_window:
             return None
 
-    qty = max(1, int(round(position.qty_open * partial_fraction)))
-    if qty >= position.qty_open:
-        qty = max(1, position.qty_open - 1)
+    qty = min(nominal - 1, max(1, int(round(nominal * partial_fraction)))) * share_units
     # LEAN's Time can be a naive New York wall clock. Use its separate UTC
     # clock for all deadlines, including calls around a date or DST change.
     if now_utc is None:

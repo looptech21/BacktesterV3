@@ -20,7 +20,14 @@ DEADLINE_VERSION = "episodic_pivot_v3_by_deadline"
 
 
 def rule_version(settings) -> str:
-    return DEADLINE_VERSION if settings.opening_volume_mode == "by_deadline" else RULE_VERSION
+    name = DEADLINE_VERSION if settings.opening_volume_mode == "by_deadline" else RULE_VERSION
+    if settings.opening_volume_basis == "same_window":
+        name += "_same_window"
+    if settings.require_fresh_cross:
+        name += "_fresh"
+    if settings.breakeven_after_2r:
+        name += "_be2r"
+    return name + ("_reentry" if settings.reentry_after_stop else "")
 
 
 def opening_gap_pct(open_price: float, previous_close: float) -> float:
@@ -34,6 +41,10 @@ class EpisodicPivotParams:
     min_gap_pct: float = 10.0
     opening_volume_window_minutes: int = 20
     opening_volume_mode: str = "window_end"
+    opening_volume_basis: str = "daily"
+    require_fresh_cross: bool = False
+    reentry_after_stop: bool = False
+    breakeven_after_2r: bool = False
     min_opening_volume_ratio: float = 3.0
     atr_period: int = 14
     adr_period: int = 21
@@ -97,6 +108,8 @@ class EpisodicPivotAdapter(SetupAdapter):
                 "min_gap_pct": self.params.min_gap_pct,
                 "opening_volume_window_minutes": self.params.opening_volume_window_minutes,
                 "opening_volume_mode": self.params.opening_volume_mode,
+                "opening_volume_basis": self.params.opening_volume_basis,
+                "require_fresh_cross": self.params.require_fresh_cross,
                 "min_opening_volume_ratio": self.params.min_opening_volume_ratio,
                 "atr_period": self.params.atr_period,
                 "adr_period": self.params.adr_period,

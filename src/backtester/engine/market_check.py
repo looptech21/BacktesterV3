@@ -12,7 +12,7 @@ from pathlib import Path
 import pandas as pd
 
 from backtester.analysis.market_data import coverage_by_day, history_dates, history_sessions, session_row
-from backtester.analysis.minute_audit import Halt, read_halts
+from backtester.analysis.minute_audit import MARKET_HALTS, Halt, read_halts
 from backtester.analysis.sessions import us_equity_sessions
 from backtester.config import RunConfig
 from backtester.engine.data_converter import (
@@ -23,6 +23,7 @@ from backtester.engine.data_converter import (
     _symbol_year_files,
     source_interval_minutes,
 )
+from backtester.engine.historical import frozen_units, read_listings, restore_units
 from backtester.engine.selected_minutes import sha256_file
 from backtester.engine.split_adjustments import SplitEvent, apply_backward_split_adjustments, load_split_events
 from backtester.paths import is_frozen_dataset_path
@@ -71,6 +72,8 @@ def validate_settings(config: RunConfig, tickers: list[str]) -> None:
             continue
         if setup.ma_exit_execution == "moc":
             raise ValueError("MOC is disabled until auction timing is validated")
+        if setup.reentry_after_stop and 5 % step:
+            raise ValueError("Next-session re-entry needs a complete five-minute opening range")
         if any(minutes % step for minutes in setup.entry_ladder_minutes):
             raise ValueError(
                 f"Entry windows must use whole {step}-minute bars. Select finer data or compatible windows."
@@ -106,6 +109,8 @@ def _inspect_file(
     events: tuple[SplitEvent, ...],
     adjust_volume: bool,
     halts: tuple[Halt, ...],
+    scale: float,
+    opening_window: int,
 ) -> tuple[list[dict], dict, str | None, str | None]:
     # Only compact daily summaries are cached. Every request hashes the file, even on a cache hit.
     payload = path.read_bytes()
@@ -127,6 +132,7 @@ def _inspect_file(
     df = _prepare_frame(raw, cfg, symbol, year, step, _symbol_stats())
     if df.empty:
         return [], {}, None, None
+    restore_units(df, scale)
     if events:
         df, _adjusted, _count = apply_backward_split_adjustments(
             df,
@@ -143,7 +149,14 @@ def _inspect_file(
     actual = df.loc[df.regular, "available"]
     first = actual.iloc[0].tz_convert("UTC").isoformat() if len(actual) else None
     last = actual.iloc[-1].tz_convert("UTC").isoformat() if len(actual) else None
-    return days, _aggregate(df), first, last
+    daily = _aggregate(df)
+    if opening_window:
+        minute = df.source_start.dt.hour * 60 + df.source_start.dt.minute - 570
+        opening = df[df.regular & (minute < opening_window)]
+        for day, group in opening.groupby("trading_day"):
+            if set(minute.loc[group.index]) == set(range(0, opening_window, step)):
+                daily[day]["opening_volume"] = float(group.volume.round().sum())
+    return days, daily, first, last
 
 
 def check_scenarios(scenarios: list[tuple[str, dict, RunConfig]]) -> list[tuple[list[str], dict]]:
@@ -165,6 +178,7 @@ def check_scenarios(scenarios: list[tuple[str, dict, RunConfig]]) -> list[tuple[
                 for setup in (cb, ep)
             ),
             ep.opening_volume_window_minutes if ep.enabled else None,
+            ep.opening_volume_basis if ep.enabled else None,
         )
         if key not in groups:
             groups[key] = ([], check_market_data(config))
@@ -224,6 +238,16 @@ def _inspect(config: RunConfig, cfg: ConversionConfig, report: dict) -> None:
     if required and not config.use_warmup:
         warnings.append(f"Warm-up disabled. Full lookbacks require {required} prior sessions")
     halts = {}
+    report["market_halts"] = [
+        {"start": h.start.isoformat(), "resume": h.resume.isoformat(), "reason": h.reason}
+        for h in MARKET_HALTS
+        if start <= h.start.date() <= cfg.end_date
+    ]
+    report["listing_coverage"] = "unverified_fixed_list"
+    if listing_file := config.data.listing_history_file:
+        report["files"][str(listing_file.resolve())] = sha256_file(listing_file)
+        report["listings"] = read_listings(listing_file, cfg.tickers)
+        report["listing_coverage"] = "as_of_scan"
     if config.data.halts_file:
         path = config.data.halts_file
         report["files"][str(path.resolve())] = sha256_file(path)
@@ -240,6 +264,10 @@ def _inspect(config: RunConfig, cfg: ConversionConfig, report: dict) -> None:
     else:
         restricted.append("No split archive available for cross-check")
     report["split_adjusted_source"] = is_frozen_dataset_path(cfg.parquet_root)
+    if report["split_adjusted_source"]:
+        report["price_units"] = frozen_units(cfg.parquet_root, cfg.split_events_file, set(cfg.tickers), cfg.end_date)
+    ep = config.setups.episodic_pivot
+    opening = ep.opening_volume_window_minutes if ep.enabled and ep.opening_volume_basis == "same_window" else 0
     for key, name in (
         ("build_manifest_sha256", "build_manifest.json"),
         ("selected_minutes_sha256", "selected_minutes.json"),
@@ -248,14 +276,22 @@ def _inspect(config: RunConfig, cfg: ConversionConfig, report: dict) -> None:
             report["files"][str((cfg.parquet_root.parent.parent / "manifests" / name).resolve())] = meta[key]
     for sym in cfg.tickers:
         splits = tuple(e for e in events.get(sym, []) if start <= e.ex_date)
-        if splits and cfg.split_adjustment_mode == "none" and not report["split_adjusted_source"]:
-            restricted.append(f"{sym}: unadjusted split in data period")
+        adjusted = report["split_adjusted_source"] or cfg.split_adjustment_mode == "splits_backward"
+        if adjusted and len({e.ex_date for e in splits}) != len(splits):
+            errors.append(f"{sym}: ambiguous split history")
+        if adjusted and any(e.ex_date > evaluation[0] and not e.ratio_new_over_old.is_integer() for e in splits):
+            errors.append(f"{sym}: fractional split during execution needs cash-in-lieu accounting")
+        if splits and not adjusted:
+            errors.append(f"{sym}: unadjusted split in data period")
+        if splits and cfg.split_adjustment_mode == "splits_backward" and not cfg.split_adjust_volume:
+            errors.append(f"{sym}: split-adjusted prices require consistent share volumes")
         apply_events = splits if cfg.split_adjustment_mode == "splits_backward" else ()
         summary = {
             "days": [],
             "first_bar_utc": None,
             "last_bar_utc": None,
             "splits": [{"date": str(s.ex_date), "factor": s.ratio_new_over_old} for s in splits],
+            "adjusted_units": adjusted,
         }
         report["symbols"][sym] = summary
         rows, daily = {}, {}
@@ -281,6 +317,8 @@ def _inspect(config: RunConfig, cfg: ConversionConfig, report: dict) -> None:
                     apply_events,
                     cfg.split_adjust_volume,
                     tuple(halts.get(sym, [])),
+                    report.get("price_units", {}).get("price_scale", {}).get(sym, 1),
+                    opening,
                 )
                 rows.update({day["date"]: day for day in days})
                 daily.update(bars)

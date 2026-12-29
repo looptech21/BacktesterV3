@@ -123,12 +123,17 @@ CURATED_SWEEP_VALUES: dict[str, list[Any]] = {
     "setups.common_breakout.require_tightening": [True, False],
     "setups.common_breakout.require_ma_alignment": [True, False],
     "setups.common_breakout.ma_alignment_mode": ["minimum", "rising_contact"],
+    "setups.common_breakout.breakout_level_mode": ["opening", "base", "high_20"],
+    "setups.common_breakout.confirm_close": [False, True],
+    "setups.common_breakout.reentry_after_stop": [False, True],
+    "setups.common_breakout.breakeven_after_2r": [False, True],
+    "setups.common_breakout.partial_exit_enabled": [True, False],
     "setups.common_breakout.ma_alignment_periods": [[10, 20], [20, 50], [20, 50, 100]],
     "setups.common_breakout.ma_alignment_tolerance_pct": [1.0, 2.0, 3.0, 5.0],
     "setups.common_breakout.require_volume_contraction": [True, False],
     "setups.common_breakout.max_consolidation_volume_ratio": [0.5, 0.7, 0.9, 1.1],
     "setups.common_breakout.orh_window_minutes": [5, 15, 30, 60],
-    "setups.common_breakout.entry_ladder_minutes": [[1, 5, 60], [1, 5, 30], [1, 3, 5], [1, 15, 60]],
+    "setups.common_breakout.entry_ladder_minutes": [[1, 5, 60], [1, 5, 30], [1, 3, 5], [1, 15, 60], [5]],
     "setups.common_breakout.stop_mode": ["running_lod", "running_lod_at_entry", "dminus1_open", "dminus1_low"],
     "setups.common_breakout.stop_cap_mode": ["hard", "warn", "off"],
     "setups.common_breakout.atr_period": [10, 14, 21, 30],
@@ -144,6 +149,10 @@ CURATED_SWEEP_VALUES: dict[str, list[Any]] = {
     "setups.episodic_pivot.min_gap_pct": [5.0, 7.5, 10.0, 15.0, 20.0],
     "setups.episodic_pivot.min_opening_volume_ratio": [1.0, 1.5, 2.0, 3.0, 4.0, 5.0],
     "setups.episodic_pivot.opening_volume_mode": ["window_end", "by_deadline"],
+    "setups.episodic_pivot.opening_volume_basis": ["daily", "same_window"],
+    "setups.episodic_pivot.require_fresh_cross": [False, True],
+    "setups.episodic_pivot.reentry_after_stop": [False, True],
+    "setups.episodic_pivot.breakeven_after_2r": [False, True],
     "setups.episodic_pivot.opening_volume_window_minutes": [5, 10, 20, 30, 60],
     "setups.episodic_pivot.ah_pm_mode": ["off", "proxy", "full"],
     "setups.episodic_pivot.premarket_gate_source_mode": [
@@ -167,6 +176,9 @@ CURATED_SWEEP_VALUES: dict[str, list[Any]] = {
     "execution.initial_cash": [50000.0, 100000.0, 150000.0, 250000.0],
     "execution.max_positions": [5, 8, 10, 15, 20],
     "execution.risk_per_trade": [0.005, 0.0075, 0.01, 0.015, 0.02],
+    "execution.max_position_fraction": [None, 0.1, 0.2, 0.3],
+    "execution.max_overnight_fraction": [None, 0.1, 0.2, 0.3],
+    "execution.reserve_trading_costs": [False, True],
     "execution.commission_per_share": [0.0, 0.001, 0.005, 0.01],
     "execution.min_commission": [0.0, 0.5, 1.0, 2.0],
     "execution.slippage_bps": [0.0, 2.5, 5.0, 10.0, 15.0],
@@ -371,7 +383,11 @@ def _build_field_specs() -> list[ScenarioFieldSpec]:
                 sweep_enabled=sweep_enabled,
                 lock_only=lock_only,
                 label=_label_from_path(path),
-                help_text=path,
+                help_text=(
+                    "WP14 uses high_20, entry ladder [5], rising_contact and [10, 20]. "
+                    "Only wp9 also supports opening and base. Legacy keeps historical settings."
+                    if path == "setups.common_breakout.formation_profile" else path
+                ),
             )
         )
 

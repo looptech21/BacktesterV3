@@ -1,6 +1,8 @@
 # Strategieregeln der technischen Referenz v3
 
-Stand 25. Dezember 2026 · [Plan](Umsetzungsplan.md) · [Prüfstand](Sanierungsstand.md) · [Varianten und Referenzfälle](Datenpruefung-2026-12-25.md)
+Stand 25. Dezember 2026 · [Plan](Umsetzungsplan.md) · [Prüfstand](Sanierungsstand.md) · [Varianten und Referenzfälle](Datenpruefung-2026-12-25.md) · [WP11 und weitere Testvarianten vom 26. Dezember](WP11-Historische-Aktienauswahl.md)
+
+[WP12](WP12-Stops-und-Ausstiege.md) und [WP13](WP13-Wiedereinstieg-und-Trendfolge.md) dokumentieren die Ausstiegsanalyse und die optionalen Versuche vom 27. Dezember. Die folgenden Referenzregeln gelten weiterhin bei unveränderten Einstellungen.
 
 Die Regeln legen reproduzierbare Entscheidungen fest. Die beiden ODT-Dateien beschreiben auch diskretionäre Varianten. Die hier gewählten Schwellen sind Ausgangswerte für Tests. Ihre wirtschaftliche Eignung ist ungeprüft. Die Skripte für technische Referenzläufe lockern die Schwellen ausdrücklich, damit die Buchführung geprüft werden kann.
 
@@ -54,6 +56,12 @@ Für beide Varianten gelten die gemeinsamen Ausführungsregeln. Die Stückzahl w
 Bei exakt 10 % Eröffnungssprung, einer Berührung auf Hoch oder Tief und einer Stop-Distanz exakt auf der zulässigen Grenze ist die jeweilige Bedingung erfüllt. Ein Schluss auf der gleitenden Linie löst keinen Verkauf aus. Beim Pivot aktiviert Gleichstand der Linie mit dem Anfangsstop den Tagesausstieg noch nicht. Eine tatsächlich gehandelte Sitzung mit True Range null zählt im ATR-Fenster mit null.
 
 Für den [UBER-Kontrollfall](Strategieabnahme-WP10.md) wurde die maximale Stop-Distanz separat von 1,0 auf 1,5 × min(ATR14, ADR21) gesetzt. Der Stop selbst bleibt am bisherigen Tagestief. Ein zweiter Test verwendet zusätzlich SMA10 statt SMA20 für den Ausstieg. Die Standardparameter bleiben unverändert.
+
+## WP14 · Optionale Filterstudie
+
+Im [Versuch](WP14-Versuchsplan.md) gilt für sämtliche Filter derselbe Ausbruch über das Hoch der letzten 20 abgeschlossenen Sitzungen und die erste vollständige Fünfminutenkerze. `formation_profile=legacy` bleibt die Vorgabe. Bei diesem historischen Profil ersetzt `high_20` die Formation weiterhin vollständig.
+
+Für den isolierten Vergleich im Szenarioeditor auf `rising_contact`, SMA [10, 20], Einstieg [5] und `high_20` stellen. `control` lässt alle Formationen durch. `only_…` misst eine Eigenschaft am letzten Höchststand in 60 Sitzungen. `wp9` durchsucht die ursprünglichen Längen. `without_…` lässt jeweils eine Anforderung weg und wiederholt die Suche. `trend` und `compression` sind zwei feste Kombinationen. Alle neuen Profile benötigen 123 vollständige Vortage. Von diesen lässt nur `wp9` zusätzlich den Vergleich mit `opening` oder `base` zu. Die [Auswertung](WP14-Breakout-Filteranalyse.md) beschreibt Messung und Grenzen. Die Standardstrategie bleibt unverändert.
 
 ## Noch vor einem Strategieexperiment festzulegen
 

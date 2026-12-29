@@ -367,7 +367,9 @@ def render_results_page(state: AppState, backtest_service: BacktestService) -> N
             journal = None
             with trades_container:
                 if trades:
-                    inspection_panel.set_context(run_config)
+                    quality = artifacts.get("data_quality") or {}
+                    units = quality.get("price_units") or {}
+                    inspection_panel.set_context(run_config, units.get("price_scale"))
                     journal = TradeJournal(run_id, trades, inspection_panel.set_active_trade)
                 else:
                     inspection_panel.set_active_trade(None)

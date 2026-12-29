@@ -122,6 +122,23 @@ def main() -> None:
     parser.add_argument("--variant", choices=["reference", "wp9"], default="reference")
     parser.add_argument("--pivot-stop-multiple", type=float, choices=[1.0, 1.5])
     parser.add_argument("--pivot-trailing-days", type=int, choices=[10, 20])
+    parser.add_argument("--breakout-trailing-days", type=int, choices=[10, 20])
+    parser.add_argument("--partial-day", type=int, choices=[3, 5])
+    parser.add_argument("--no-partial", action="store_true", help="Keep the full breakout lot until stop or trend exit")
+    parser.add_argument("--breakeven-after-2r", action="store_true")
+    parser.add_argument("--reentry-after-stop", action="store_true")
+    parser.add_argument("--stop-mode", choices=["running_lod_at_entry", "dminus1_low", "dminus1_open"])
+    parser.add_argument("--entry-window", type=int, choices=[1, 5, 30, 60], help="Use just this opening range")
+    parser.add_argument("--breakout-level", choices=["opening", "base", "high_20"])
+    parser.add_argument("--confirm-close", action="store_true")
+    parser.add_argument(
+        "--same-window", type=int, help="Compare the first N minutes to the same window on 20 prior days"
+    )
+    parser.add_argument("--fresh-cross", action="store_true")
+    parser.add_argument("--max-position", type=float)
+    parser.add_argument("--max-overnight", type=float)
+    parser.add_argument("--reserve-costs", action="store_true")
+    parser.add_argument("--listing-history", type=Path)
     parser.add_argument("--halts", type=Path)
     parser.add_argument("--start", type=date.fromisoformat, default=date(2025, 6, 3))
     parser.add_argument("--end", type=date.fromisoformat, default=date(2025, 7, 30))
@@ -140,6 +157,44 @@ def main() -> None:
         pivot_stop_multiple=args.pivot_stop_multiple,
         pivot_trailing_days=args.pivot_trailing_days,
     )
+    payload = config.model_dump()
+    cb, ep = payload["setups"]["common_breakout"], payload["setups"]["episodic_pivot"]
+    if args.breakout_level or args.confirm_close or args.breakout_trailing_days or args.partial_day or args.no_partial:
+        if not cb["enabled"]:
+            parser.error("Breakout options require an active breakout")
+        if args.no_partial and args.partial_day:
+            parser.error("A partial exit day requires enabled partial sales")
+        cb["partial_exit_enabled"] = not args.no_partial
+        cb.update(breakout_level_mode=args.breakout_level or "opening", confirm_close=args.confirm_close)
+        if args.breakout_trailing_days:
+            cb["trailing_ma_days"] = args.breakout_trailing_days
+        if args.partial_day:
+            cb["partial_exit_day"] = args.partial_day
+    for setup in (cb, ep):
+        if setup["enabled"]:
+            setup["reentry_after_stop"] = args.reentry_after_stop
+            setup["breakeven_after_2r"] = args.breakeven_after_2r
+            if args.stop_mode:
+                setup["stop_mode"] = args.stop_mode
+            if args.entry_window:
+                setup["entry_ladder_minutes"] = [args.entry_window]
+    if args.same_window is not None or args.fresh_cross:
+        if not ep["enabled"]:
+            parser.error("Pivot options require an active pivot")
+        ep["require_fresh_cross"] = args.fresh_cross
+        if args.same_window is not None:
+            ep.update(
+                opening_volume_mode="window_end",
+                opening_volume_basis="same_window",
+                opening_volume_window_minutes=args.same_window,
+            )
+    payload["execution"].update(
+        max_position_fraction=args.max_position,
+        max_overnight_fraction=args.max_overnight,
+        reserve_trading_costs=args.reserve_costs,
+    )
+    payload["data"]["listing_history_file"] = args.listing_history
+    config = RunConfig.model_validate(payload)
     if args.reference_file:
         prepare_reference(args.reference_file, config)
     dates = [str(d) for d in us_equity_sessions(args.start, args.end)]

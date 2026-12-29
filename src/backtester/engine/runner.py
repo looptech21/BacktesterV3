@@ -118,6 +118,8 @@ def _stage_convert(
         conv_config = replace(_to_conversion_config(config, tickers), lean_data_root=run_dir / "lean_data")
         report = convert_parquet_to_lean(conv_config)
         report.quality["preflight"] = check
+        if report.quality.get("price_units") != check.get("price_units"):
+            report.quality["errors"].append("Price units changed after data check")
         report.quality["warnings"].extend(w for w in check["warnings"] if w not in report.quality["warnings"])
         if any(check["files"].get(i["path"]) != i.get("sha256") for i in report.quality["inputs"]) or any(
             not Path(path).is_file() or sha256_file(Path(path)) != digest for path, digest in check["files"].items()
@@ -268,6 +270,7 @@ def _check_execution(
     from collections import Counter
 
     from backtester.engine.data_converter import is_real_bar_end
+    from backtester.engine.historical import share_factor
     from backtester.engine.lean_ingest import reconcile_lean_events, reconcile_order_journals
 
     issues = reconcile_lean_events(run_dir, fills, max_error_rate=config.execution.max_order_error_rate)
@@ -276,11 +279,16 @@ def _check_execution(
         issues.append("Mandatory end-of-run liquidation incomplete")
     quantities = Counter()
     commissions = Counter()
+    check = json.loads((run_dir / "data_quality.json").read_bytes())["preflight"]
     for item in fills:
         fill_day = datetime.fromisoformat(item["fill_ts_utc"]).astimezone(ZoneInfo("America/New_York")).date()
         if not config.period.start_date <= fill_day <= config.period.end_date:
             issues.append(f"Fill outside evaluation period: {item['order_id']}")
-        quantities[item["order_id"]] += item["qty"]
+        details = check["symbols"][item["symbol"]]
+        units = share_factor(details["splits"], fill_day) if details.get("adjusted_units") else 1
+        if item["qty"] % units:
+            issues.append(f"Fractional nominal execution for order {item['order_id']}")
+        quantities[item["order_id"]] += item["qty"] / units
         commissions[item["order_id"]] += item["fee"]
         if item["experiment_id"] != exp_id:
             issues.append(f"Wrong experiment in fill {item['order_id']}")
@@ -292,7 +300,6 @@ def _check_execution(
             issues.append(f"Commission differs from configured amount for order {oid}")
     debug = json.loads((run_dir / "lean_runtime_debug.json").read_bytes())
     if config.use_warmup:
-        check = json.loads((run_dir / "data_quality.json").read_bytes())["preflight"]
         expected = {symbol: len(rows) for symbol, rows in check["history"].items()}
         if debug.get("warmup_sessions") != expected:
             issues.append("LEAN warm-up history differs from the preflight")
@@ -407,7 +414,9 @@ def run_pipeline(
         )
         manifest["execution_evidence"] = evidence
         if check := quality.get("preflight"):
-            manifest["data_check"] = {k: v for k, v in check.items() if k not in ("symbols", "history", "files")}
+            manifest["data_check"] = {
+                k: v for k, v in check.items() if k not in ("symbols", "history", "files", "listings")
+            }
             manifest["data_check"]["symbols"] = {
                 sym: {k: v for k, v in item.items() if k != "days"} for sym, item in check["symbols"].items()
             }
@@ -500,6 +509,18 @@ def run_pipeline(
         metrics = compute_run_metrics(
             trades, fills=fills, run_dir=run_dir, config=config, setup_decisions=decisions, source_sessions=sessions
         )
+        debug = json.loads((run_dir / "lean_runtime_debug.json").read_bytes())
+        metrics["peak_position_fraction"] = debug.get("peak_position_fraction", {})
+        closing = debug.get("closing_position_fraction", {})
+        limit = config.execution.max_overnight_fraction
+        metrics["overnight_limit_breaches"] = [
+            {"day": day, "symbol": symbol, "fraction": weight, "limit": limit}
+            for day, positions in closing.items()
+            for symbol, weight in positions.items()
+            if limit is not None and weight > limit
+        ]
+        if metrics["overnight_limit_breaches"]:
+            reasons.append("Position above overnight target at close. Check overnight_limit_breaches.")
         reasons.extend(metrics.get("portfolio_reasons", []))
         if metrics.get("portfolio_status") != "complete":
             reasons.append("Portfolio coverage incomplete")

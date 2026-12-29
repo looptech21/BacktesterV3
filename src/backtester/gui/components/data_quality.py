@@ -80,6 +80,10 @@ def show_check(check: dict, artifacts: dict | None = None) -> None:
             on_click=lambda: ui.download(coverage_csv(check["symbols"]).encode(), "sessions.csv"),
         ).props("flat no-caps")
     ui.label(check["source"]).classes("text-xs font-mono break-all")
+    if check.get("listing_coverage") == "unverified_fixed_list":
+        ui.label("Fixed list only. Historical listing and OTC status are unverified.").classes("text-amber-700")
+    elif check.get("listing_coverage") == "as_of_scan":
+        ui.label("Historical listings checked at the previous regular close. Unknown listings cannot enter.")
     ui.label(
         f"Full lookback {check['required_sessions']} sessions · Warm-up from {check.get('data_start', '?')}"
         if check["warmup"]
@@ -96,6 +100,7 @@ def show_check(check: dict, artifacts: dict | None = None) -> None:
             {
                 "id": sym,
                 "Symbol": sym,
+                "Price scale": check.get("price_units", {}).get("price_scale", {}).get(sym, 1),
                 "First (NY)": _day(first) if first else "—",
                 "Last (NY)": _day(last) if last else "—",
                 "Warm-up": data.get("warmup_sessions", 0),

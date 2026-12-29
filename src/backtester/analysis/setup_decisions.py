@@ -22,6 +22,10 @@ CANDIDATE_EVENT_TYPES = {"candidate_created", "entry_submitted", "entry_rejected
 _REASON_LABELS: dict[str, str] = {
     "ENTRY_BLOCKED_NO_MARGIN": "Blocked: Insufficient margin",
     "ENTRY_NOT_TRIGGERED": "Not triggered",
+    "ENTRY_ALREADY_USED": "Triggered but already held, reserved or bought today",
+    "ENTRY_POSITION_LIMIT": "Triggered but position limit reached",
+    "ENTRY_RISK_LIMIT": "Risk or concentration limit below one share",
+    "EP_WINDOW_HISTORY_MISSING": "Incomplete opening volume history",
     "ENTRY_QTY_ZERO": "Rejected: Position size is zero",
     "ENTRY_SUBMITTED_UNFILLED": "Submitted but not filled",
     "EP_ADV20_MISSING": "Rejected: Missing ADV20 reference",

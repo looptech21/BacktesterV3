@@ -31,6 +31,27 @@ def experiment_id(config: RunConfig) -> str:
         config_dump["data"].pop("quality_mode")
     if config.data.halts_file is None:
         config_dump["data"].pop("halts_file")
+    if config.data.listing_history_file is None:
+        config_dump["data"].pop("listing_history_file")
+    for key in ("max_position_fraction", "max_overnight_fraction", "reserve_trading_costs"):
+        if not config_dump["execution"][key]:
+            config_dump["execution"].pop(key)
+    if config.setups.common_breakout.breakout_level_mode == "opening":
+        config_dump["setups"]["common_breakout"].pop("breakout_level_mode")
+    if config.setups.common_breakout.formation_profile == "legacy":
+        config_dump["setups"]["common_breakout"].pop("formation_profile")
+    if not config.setups.common_breakout.confirm_close:
+        config_dump["setups"]["common_breakout"].pop("confirm_close")
+    for settings in config_dump["setups"].values():
+        for key in ("reentry_after_stop", "breakeven_after_2r"):
+            if not settings[key]:
+                settings.pop(key)
+    if config.setups.common_breakout.partial_exit_enabled:
+        config_dump["setups"]["common_breakout"].pop("partial_exit_enabled")
+    if config.setups.episodic_pivot.opening_volume_basis == "daily":
+        config_dump["setups"]["episodic_pivot"].pop("opening_volume_basis")
+    if not config.setups.episodic_pivot.require_fresh_cross:
+        config_dump["setups"]["episodic_pivot"].pop("require_fresh_cross")
     if config.setups.common_breakout.ma_alignment_mode == "minimum":
         config_dump["setups"]["common_breakout"].pop("ma_alignment_mode")
     if config.setups.episodic_pivot.opening_volume_mode == "window_end":

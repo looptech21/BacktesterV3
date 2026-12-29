@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
 
-def install_cost_models(security: Any, execution: Any, slippage_by_order: dict[int, float]) -> None:
+def install_cost_models(
+    security: Any, execution: Any, slippage_by_order: dict[int, float], share_units: Callable[[], int] = lambda: 1
+) -> None:
     """Install models after LEAN's AlgorithmImports path has been resolved."""
     from AlgorithmImports import CashAmount, FeeModel, OrderFee
 
@@ -16,7 +19,7 @@ def install_cost_models(security: Any, execution: Any, slippage_by_order: dict[i
 
     class EquityCommission(FeeModel):
         def get_order_fee(self, parameters):
-            quantity = abs(float(parameters.Order.Quantity))
+            quantity = abs(float(parameters.Order.Quantity)) / share_units()
             return OrderFee(CashAmount(max(minimum, quantity * per_share), "USD"))
 
         GetOrderFee = get_order_fee

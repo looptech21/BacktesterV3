@@ -64,3 +64,28 @@ def cap_qty_by_margin(
 
     margin_qty = int(buffered_margin // per_share_margin)
     return max(0, min(int(requested_qty), margin_qty))
+
+
+def limit_entry(requested: int, units: int, price: float, stop: float, equity: float, held: int, execution) -> int:
+    """Round in historical shares. Optional reserves cover an entry and one stop sale."""
+    shares = requested // units
+    cap = getattr(execution, "max_position_fraction", None)
+    reserve = getattr(execution, "reserve_trading_costs", False)
+    if not reserve and cap is None:
+        return shares * units
+    capital = Decimal(str(equity))
+    entry, exit_price = Decimal(str(price)), Decimal(str(stop))
+    slip = Decimal(str(execution.slippage_bps)) / 10000 if reserve else Decimal(0)
+    if cap is not None:
+        available = int(capital * Decimal(str(cap)) // (entry * (1 + slip))) - held
+        shares = min(shares, max(0, available // units))
+    if not reserve:
+        return shares * units
+    budget = capital * Decimal(str(execution.risk_per_trade))
+    loss = units * (entry - exit_price + slip * (entry + exit_price))
+    minimum = Decimal(str(execution.min_commission))
+    fee = Decimal(str(execution.commission_per_share))
+    # Both fee regimes must satisfy the budget because each leg costs max(minimum, rate * qty).
+    if loss <= 0 or budget <= 2 * minimum:
+        return 0
+    return units * min(shares, int((budget - 2 * minimum) // loss), int(budget // (loss + 2 * fee)))

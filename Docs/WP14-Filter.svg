@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="580" viewBox="0 0 1000 580" font-family="Segoe UI,Arial,sans-serif">
+<title>Zusatznutzen je Kontrollchance in Plan-R</title>
+<rect width="1000" height="580" fill="#ffffff"/>
+<text x="24" y="38" text-anchor="start" font-size="23" fill="#192f47" font-weight="650">Zusatznutzen je Kontrollchance in Plan-R</text>
+<text x="24" y="67" text-anchor="start" font-size="15" fill="#192f47" font-weight="400">Gleiche Ausbruchsschwelle · 20er-Tagesblöcke · simultane 95-%-Intervalle über 23 Vergleiche</text>
+<text x="375" y="104" text-anchor="middle" font-size="18" fill="#006e77" font-weight="650">Einzeln zur Kontrolle</text>
+<path d="M211 135 L211 524" stroke="#d9e3eb" stroke-width="1"/>
+<text x="211" y="128" text-anchor="middle" font-size="13" fill="#192f47" font-weight="400">-0,4</text>
+<path d="M293 135 L293 524" stroke="#d9e3eb" stroke-width="1"/>
+<text x="293" y="128" text-anchor="middle" font-size="13" fill="#192f47" font-weight="400">-0,2</text>
+<path d="M375 135 L375 524" stroke="#192f47" stroke-width="1"/>
+<text x="375" y="128" text-anchor="middle" font-size="13" fill="#192f47" font-weight="400">0,0</text>
+<path d="M457 135 L457 524" stroke="#d9e3eb" stroke-width="1"/>
+<text x="457" y="128" text-anchor="middle" font-size="13" fill="#192f47" font-weight="400">0,2</text>
+<path d="M539 135 L539 524" stroke="#d9e3eb" stroke-width="1"/>
+<text x="539" y="128" text-anchor="middle" font-size="13" fill="#192f47" font-weight="400">0,4</text>
+<text x="24" y="161" text-anchor="start" font-size="15" fill="#192f47" font-weight="400">Kursimpuls</text>
+<path d="M289.41253906828194 156 L513.3333398140197 156" stroke="#006e77" stroke-width="2"/>
+<circle cx="401.37293944115083" cy="156" r="5" fill="#006e77"/>
+<text x="401.37293944115083" y="148" text-anchor="middle" font-size="12" fill="#006e77" font-weight="650">+0,064</text>
+<text x="24" y="200" text-anchor="start" font-size="15" fill="#192f47" font-weight="400">63 Schlusskurse</text>
+<path d="M275.30571017891833 195 L499.22651092465617 195" stroke="#006e77" stroke-width="2"/>
+<circle cx="387.2661105517873" cy="195" r="5" fill="#006e77"/>
+<text x="387.2661105517873" y="187" text-anchor="middle" font-size="12" fill="#006e77" font-weight="650">+0,030</text>
+<text x="24" y="239" text-anchor="start" font-size="15" fill="#192f47" font-weight="400">Mindestens 10 Tage</text>
+<path d="M232.78781934207976 234 L456.70862008781756 234" stroke="#006e77" stroke-width="2"/>
+<circle cx="344.7482197149487" cy="234" r="5" fill="#006e77"/>
+<text x="344.7482197149487" y="226" text-anchor="middle" font-size="12" fill="#006e77" font-weight="650">-0,074</text>
+<text x="24" y="278" text-anchor="start" font-size="15" fill="#192f47" font-weight="400">Höchstens 40 Tage</text>
+<path d="M270.32288406344344 273 L494.2436848091813 273" stroke="#006e77" stroke-width="2"/>
+<circle cx="382.2832844363124" cy="273" r="5" fill="#006e77"/>
+<text x="382.2832844363124" y="265" text-anchor="middle" font-size="12" fill="#006e77" font-weight="650">+0,018</text>
+<text x="24" y="317" text-anchor="start" font-size="15" fill="#192f47" font-weight="400">Tiefe bis 25 %</text>
+<path d="M289.91555485770164 312 L513.8363556034394 312" stroke="#006e77" stroke-width="2"/>
+<circle cx="401.8759552305705" cy="312" r="5" fill="#006e77"/>
+<text x="401.8759552305705" y="304" text-anchor="middle" font-size="12" fill="#006e77" font-weight="650">+0,066</text>
+<text x="24" y="356" text-anchor="start" font-size="15" fill="#192f47" font-weight="400">Geordnete Tiefs</text>
+<path d="M252.7299438243318 351 L476.6507445700696 351" stroke="#006e77" stroke-width="2"/>
+<circle cx="364.6903441972007" cy="351" r="5" fill="#006e77"/>
+<text x="364.6903441972007" y="343" text-anchor="middle" font-size="12" fill="#006e77" font-weight="650">-0,025</text>
+<text x="24" y="395" text-anchor="start" font-size="15" fill="#192f47" font-weight="400">Verengung</text>
+<path d="M274.3293877720499 390 L498.25018851778776 390" stroke="#006e77" stroke-width="2"/>
+<circle cx="386.2897881449188" cy="390" r="5" fill="#006e77"/>
+<text x="386.2897881449188" y="382" text-anchor="middle" font-size="12" fill="#006e77" font-weight="650">+0,028</text>
+<text x="24" y="434" text-anchor="start" font-size="15" fill="#192f47" font-weight="400">Steigende SMA</text>
+<path d="M253.5395612113478 429 L477.46036195708564 429" stroke="#006e77" stroke-width="2"/>
+<circle cx="365.4999615842167" cy="429" r="5" fill="#006e77"/>
+<text x="365.4999615842167" y="421" text-anchor="middle" font-size="12" fill="#006e77" font-weight="650">-0,023</text>
+<text x="24" y="473" text-anchor="start" font-size="15" fill="#192f47" font-weight="400">SMA-Kontakt</text>
+<path d="M278.2672500099561 468 L502.18805075569395 468" stroke="#006e77" stroke-width="2"/>
+<circle cx="390.227650382825" cy="468" r="5" fill="#006e77"/>
+<text x="390.227650382825" y="460" text-anchor="middle" font-size="12" fill="#006e77" font-weight="650">+0,037</text>
+<text x="24" y="512" text-anchor="start" font-size="15" fill="#192f47" font-weight="400">Volumenrückgang</text>
+<path d="M238.77236456065762 507 L462.6931653063955 507" stroke="#006e77" stroke-width="2"/>
+<circle cx="350.73276493352654" cy="507" r="5" fill="#006e77"/>
+<text x="350.73276493352654" y="499" text-anchor="middle" font-size="12" fill="#006e77" font-weight="650">-0,059</text>
+<text x="775" y="104" text-anchor="middle" font-size="18" fill="#b34c16" font-weight="650">Innerhalb von WP9</text>
+<path d="M611 135 L611 524" stroke="#d9e3eb" stroke-width="1"/>
+<text x="611" y="128" text-anchor="middle" font-size="13" fill="#192f47" font-weight="400">-0,4</text>
+<path d="M693 135 L693 524" stroke="#d9e3eb" stroke-width="1"/>
+<text x="693" y="128" text-anchor="middle" font-size="13" fill="#192f47" font-weight="400">-0,2</text>
+<path d="M775 135 L775 524" stroke="#192f47" stroke-width="1"/>
+<text x="775" y="128" text-anchor="middle" font-size="13" fill="#192f47" font-weight="400">0,0</text>
+<path d="M857 135 L857 524" stroke="#d9e3eb" stroke-width="1"/>
+<text x="857" y="128" text-anchor="middle" font-size="13" fill="#192f47" font-weight="400">0,2</text>
+<path d="M939 135 L939 524" stroke="#d9e3eb" stroke-width="1"/>
+<text x="939" y="128" text-anchor="middle" font-size="13" fill="#192f47" font-weight="400">0,4</text>
+<path d="M663.8795229464108 156 L887.8003236921486 156" stroke="#b34c16" stroke-width="2"/>
+<circle cx="775.8399233192797" cy="156" r="5" fill="#b34c16"/>
+<text x="775.8399233192797" y="148" text-anchor="middle" font-size="12" fill="#b34c16" font-weight="650">+0,002</text>
+<path d="M671.5800557590619 195 L895.5008565047997 195" stroke="#b34c16" stroke-width="2"/>
+<circle cx="783.5404561319308" cy="195" r="5" fill="#b34c16"/>
+<text x="783.5404561319308" y="187" text-anchor="middle" font-size="12" fill="#b34c16" font-weight="650">+0,021</text>
+<path d="M664.1130250895452 234 L888.033825835283 234" stroke="#b34c16" stroke-width="2"/>
+<circle cx="776.0734254624141" cy="234" r="5" fill="#b34c16"/>
+<text x="776.0734254624141" y="226" text-anchor="middle" font-size="12" fill="#b34c16" font-weight="650">+0,003</text>
+<path d="M663.0395996271311 273 L886.9604003728689 273" stroke="#b34c16" stroke-width="2"/>
+<circle cx="775.0" cy="273" r="5" fill="#b34c16"/>
+<text x="775.0" y="265" text-anchor="middle" font-size="12" fill="#b34c16" font-weight="650">+0,000</text>
+<path d="M654.7663500560395 312 L878.6871508017773 312" stroke="#b34c16" stroke-width="2"/>
+<circle cx="766.7267504289084" cy="312" r="5" fill="#b34c16"/>
+<text x="766.7267504289084" y="304" text-anchor="middle" font-size="12" fill="#b34c16" font-weight="650">-0,020</text>
+<path d="M663.0395996271311 351 L886.9604003728689 351" stroke="#b34c16" stroke-width="2"/>
+<circle cx="775.0" cy="351" r="5" fill="#b34c16"/>
+<text x="775.0" y="343" text-anchor="middle" font-size="12" fill="#b34c16" font-weight="650">+0,000</text>
+<path d="M664.8512174430502 390 L888.7720181887881 390" stroke="#b34c16" stroke-width="2"/>
+<circle cx="776.8116178159192" cy="390" r="5" fill="#b34c16"/>
+<text x="776.8116178159192" y="382" text-anchor="middle" font-size="12" fill="#b34c16" font-weight="650">+0,004</text>
+<path d="M660.5374319538668 429 L884.4582326996047 429" stroke="#b34c16" stroke-width="2"/>
+<circle cx="772.4978323267358" cy="429" r="5" fill="#b34c16"/>
+<text x="772.4978323267358" y="421" text-anchor="middle" font-size="12" fill="#b34c16" font-weight="650">-0,006</text>
+<path d="M660.373344960994 468 L884.2941457067318 468" stroke="#b34c16" stroke-width="2"/>
+<circle cx="772.3337453338629" cy="468" r="5" fill="#b34c16"/>
+<text x="772.3337453338629" y="460" text-anchor="middle" font-size="12" fill="#b34c16" font-weight="650">-0,007</text>
+<path d="M622.6707692574421 507 L846.5915700031799 507" stroke="#b34c16" stroke-width="2"/>
+<circle cx="734.631169630311" cy="507" r="5" fill="#b34c16"/>
+<text x="734.631169630311" y="499" text-anchor="middle" font-size="12" fill="#b34c16" font-weight="650">-0,098</text>
+<text x="24" y="559" text-anchor="start" font-size="15" fill="#192f47" font-weight="400">Links von null kostete der Filter Ertrag. Rechts von null verbesserte er das Ergebnis.</text>
+</svg>

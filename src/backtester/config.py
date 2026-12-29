@@ -21,6 +21,7 @@ from typing import Annotated, Any, Literal
 import yaml
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from backtester.engine.strategies.formation import FormationProfile
 from backtester.paths import FROZEN_DATASET_ROOT, SPLIT_EVENTS_FILE, host_path, is_frozen_dataset_path
 
 _FROZEN = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
@@ -80,6 +81,7 @@ class DataConfig(BaseModel):
     split_adjust_volume: bool = True
     quality_mode: Literal["diagnostic", "acceptance"] = "diagnostic"
     halts_file: HostPath | None = None
+    listing_history_file: HostPath | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -169,6 +171,12 @@ class CommonBreakoutConfig(BaseModel):
     ma_alignment_tolerance_pct: float = 3.0
     require_volume_contraction: bool = True
     max_consolidation_volume_ratio: float = 0.7
+    breakout_level_mode: Literal["opening", "base", "high_20"] = "opening"
+    formation_profile: FormationProfile = "legacy"
+    confirm_close: bool = False
+    reentry_after_stop: bool = False
+    breakeven_after_2r: bool = False
+    partial_exit_enabled: bool = True
     orh_window_minutes: int = 5
     entry_ladder_minutes: list[int] = Field(default_factory=lambda: [1, 5, 60])
     stop_mode: Literal["running_lod", "running_lod_at_entry", "dminus1_open", "dminus1_low"] = "running_lod"
@@ -191,6 +199,22 @@ class CommonBreakoutConfig(BaseModel):
             raise ValueError("MA periods must be positive")
         if self.ma_alignment_mode == "rising_contact" and not self.require_ma_alignment:
             raise ValueError("Rising contact requires MA alignment")
+        if self.formation_profile != "legacy":
+            if self.formation_profile != "wp9" and self.breakout_level_mode != "high_20":
+                raise ValueError("WP14 filter comparisons require high_20")
+            if self.entry_ladder_minutes != [5] or self.confirm_close or self.reentry_after_stop:
+                raise ValueError("WP14 requires the [5] entry ladder, high confirmation and no re-entry")
+            if self.ma_alignment_mode != "rising_contact" or self.ma_alignment_periods != [10, 20]:
+                raise ValueError("WP14 requires rising_contact with SMA periods [10, 20]")
+            # Fixed comparisons must not silently ignore edited formation parameters.
+            for name in (
+                "impulse_lookback_days", "min_impulse_return_pct", "min_3m_return_pct", "consolidation_min_days",
+                "consolidation_max_days", "max_consolidation_depth_pct", "require_orderly_lows",
+                "consolidation_low_tolerance_pct", "require_tightening", "require_volume_contraction",
+                "max_consolidation_volume_ratio", "ma_alignment_tolerance_pct",
+            ):
+                if getattr(self, name) != type(self).model_fields[name].default:
+                    raise ValueError(f"WP14 uses the fixed WP9 setting for {name}")
         return self
 
     @field_validator("entry_ladder_minutes")
@@ -216,6 +240,10 @@ class EpisodicPivotConfig(BaseModel):
     min_opening_volume_ratio: float = Field(default=3.0, ge=0)
     opening_volume_window_minutes: int = Field(default=20, gt=0, lt=390)
     opening_volume_mode: Literal["window_end", "by_deadline"] = "window_end"
+    opening_volume_basis: Literal["daily", "same_window"] = "daily"
+    require_fresh_cross: bool = False
+    reentry_after_stop: bool = False
+    breakeven_after_2r: bool = False
     ah_pm_mode: Literal["off", "proxy", "full"] = "off"
     premarket_gate_source_mode: Literal["precomputed_preferred", "require_precomputed", "proxy_only"] = (
         "precomputed_preferred"
@@ -257,6 +285,10 @@ class EpisodicPivotConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_stop_multiples(self) -> EpisodicPivotConfig:
+        if self.opening_volume_basis == "same_window" and (
+            self.opening_volume_mode != "window_end" or self.ah_pm_mode == "full"
+        ):
+            raise ValueError("Same-window volume requires a completed regular opening window")
         if self.opening_volume_mode == "by_deadline" and self.ah_pm_mode == "full":
             raise ValueError("The opening volume deadline requires regular-session activation")
         if self.max_stop_multiple_hard < self.max_stop_multiple:
@@ -288,6 +320,9 @@ class ExecutionConfig(BaseModel):
     initial_cash: float = Field(default=100_000.0, gt=0)
     max_positions: int = Field(default=10, ge=1)
     risk_per_trade: float = 0.01
+    max_position_fraction: float | None = Field(default=None, gt=0, le=1)
+    max_overnight_fraction: float | None = Field(default=None, gt=0, le=1)
+    reserve_trading_costs: bool = False
     commission_per_share: float = Field(default=0.005, ge=0)
     min_commission: float = Field(default=1.0, ge=0)
     slippage_bps: float = Field(default=5.0, ge=0, lt=10_000)

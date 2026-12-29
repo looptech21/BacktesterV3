@@ -12,7 +12,9 @@ from decimal import Decimal
 
 import pandas as pd
 
+from backtester.analysis.market_data import history_dates
 from backtester.engine.strategies.base import SetupAdapter, ensure_daily_history_columns
+from backtester.engine.strategies.formation import BITS, HISTORY, FormationProfile, measure
 from backtester.models import DailyScanContext, SetupSignal
 
 RULE_VERSION = "common_breakout_v3_reference"
@@ -20,7 +22,20 @@ CONTACT_VERSION = "common_breakout_v3_rising_contact"
 
 
 def rule_version(settings) -> str:
-    return CONTACT_VERSION if settings.ma_alignment_mode == "rising_contact" else RULE_VERSION
+    name = CONTACT_VERSION if settings.ma_alignment_mode == "rising_contact" else RULE_VERSION
+    if settings.breakout_level_mode == "high_20":
+        name = "common_breakout_v3_high_20"
+    elif settings.breakout_level_mode == "base":
+        name += "_base"
+    if settings.formation_profile != "legacy":
+        name = f"common_breakout_wp14_{settings.formation_profile}_{settings.breakout_level_mode}"
+    if settings.confirm_close:
+        name += "_close"
+    if not settings.partial_exit_enabled:
+        name += "_no_partial"
+    if settings.breakeven_after_2r:
+        name += "_be2r"
+    return name + ("_reentry" if settings.reentry_after_stop else "")
 
 
 @dataclass(frozen=True)
@@ -40,12 +55,18 @@ class CommonBreakoutParams:
     ma_alignment_tolerance_pct: float = 3.0
     require_volume_contraction: bool = True
     max_consolidation_volume_ratio: float = 0.7
+    breakout_level_mode: str = "opening"
+    confirm_close: bool = False
+    reentry_after_stop: bool = False
+    breakeven_after_2r: bool = False
+    partial_exit_enabled: bool = True
     atr_period: int = 14
     adr_period: int = 21
     max_stop_multiple: float = 1.0
     entry_ladder_minutes: list[int] | None = None
     stop_cap_mode: str = "hard"
     rule_version: str = ""
+    formation_profile: FormationProfile = "legacy"
 
 
 def _safe_float(value: object) -> float | None:
@@ -102,7 +123,10 @@ class CommonBreakoutAdapter(SetupAdapter):
     def __init__(self, params: CommonBreakoutParams | None = None) -> None:
         self.params = params or CommonBreakoutParams()
 
-    def compute_setups(self, daily_history_up_to_dminus1: pd.DataFrame, ctx: DailyScanContext) -> list[SetupSignal]:
+    def compute_setups(
+        self, daily_history_up_to_dminus1: pd.DataFrame, ctx: DailyScanContext, *,
+        evidence: dict | None = None, incomplete: set | None = None,
+    ) -> list[SetupSignal]:
         ensure_daily_history_columns(daily_history_up_to_dminus1)
         df = daily_history_up_to_dminus1.sort_values("trading_day").copy()
         if df.empty:
@@ -113,6 +137,50 @@ class CommonBreakoutAdapter(SetupAdapter):
 
         symbol = str(df["ticker"].iloc[-1]).upper()
         p = self.params
+        if p.formation_profile != "legacy" or p.breakout_level_mode == "high_20":
+            selected = None
+            if p.formation_profile != "legacy":
+                prior = df.tail(HISTORY)
+                days = tuple(pd.to_datetime(prior.trading_day).dt.date)
+                if (
+                    len(days) != HISTORY or days != history_dates(ctx.signal_day, HISTORY)
+                    or (incomplete and not incomplete.isdisjoint(days))
+                ):
+                    if evidence is not None:
+                        evidence.update(reason="incomplete_history", accepted=False)
+                    return []
+                result = measure(*(prior[name].tolist() for name in ("high", "low", "close", "volume")))
+                selected = result.select(p.formation_profile)
+                if evidence is not None:
+                    evidence.update(
+                        anchor=result.anchor, selected=selected, accepted=selected is not None,
+                        failed_masks_from_4_days=result.failures,
+                        anchor_failures=[k for k, bit in BITS.items() if result.failures[result.anchor - 4] & bit],
+                    )
+                if selected is None:
+                    return []
+            if len(df) < 20:
+                return []
+            level_days = 20 if p.breakout_level_mode == "high_20" else selected
+            return [
+                SetupSignal(
+                    symbol=symbol,
+                    setup_type="common_breakout",
+                    signal_ts_utc=ctx.generated_at_utc,
+                    trading_day=ctx.signal_day,
+                    breakout_level=float(df.high.tail(level_days).max()),
+                    stop_level=float(df.low.iloc[-1]),
+                    validity_end_ts_utc=datetime.combine(
+                        ctx.signal_day + timedelta(days=1), datetime.min.time(), tzinfo=UTC
+                    ),
+                    metadata={
+                        "rule_version": p.rule_version or rule_version(p),
+                        "breakout_level_mode": p.breakout_level_mode,
+                        **({"cons_len": selected} if selected is not None else {}),
+                        "confirm_close": p.confirm_close,
+                    },
+                )
+            ]
         precomputed = ctx.precomputed_daily_indicators or None
         min_len = p.consolidation_max_days + 5
         if len(df) < min_len:
@@ -208,17 +276,19 @@ class CommonBreakoutAdapter(SetupAdapter):
 
             cons_start_close = float(consolidation["close"].iloc[0])
             impulse_return_pct = (cons_start_close / impulse_low - 1.0) * 100.0
-            if impulse_return_pct < p.min_impulse_return_pct:
+            if Decimal(str(cons_start_close)) * 100 < Decimal(str(impulse_low)) * (
+                100 + Decimal(str(p.min_impulse_return_pct))
+            ):
                 continue
 
             # 3-month return check: current price vs 63 trading days ago
             if p.min_3m_return_pct is not None and len(df) >= 63:
                 close_now = float(df["close"].iloc[-1])
                 close_63d_ago = float(df["close"].iloc[-63])
-                if close_63d_ago > 0:
-                    return_3m = (close_now / close_63d_ago - 1.0) * 100.0
-                    if return_3m < p.min_3m_return_pct:
-                        continue
+                if close_63d_ago > 0 and Decimal(str(close_now)) * 100 < Decimal(str(close_63d_ago)) * (
+                    100 + Decimal(str(p.min_3m_return_pct))
+                ):
+                    continue
 
             last_day = df.iloc[-1]
             signal_ts = ctx.generated_at_utc
@@ -236,6 +306,8 @@ class CommonBreakoutAdapter(SetupAdapter):
                     "rule_version": self.params.rule_version or rule_version(p),
                     **({"ma_contact": contact} if contact else {}),
                     "cons_len": cons_len,
+                    "breakout_level_mode": p.breakout_level_mode,
+                    "confirm_close": p.confirm_close,
                     "depth_pct": depth_pct,
                     "impulse_return_pct": impulse_return_pct,
                     "atr_period": p.atr_period,

@@ -24,6 +24,7 @@ import numpy as np
 import pandas as pd
 
 from backtester.analysis.sessions import regular_close_minute, us_equity_sessions
+from backtester.engine.historical import frozen_units, restore_units
 from backtester.engine.selected_minutes import sha256_file
 from backtester.engine.split_adjustments import (
     SplitAdjustmentError,
@@ -494,6 +495,10 @@ def convert_parquet_to_lean(
         "split_adjust_volume": cfg.split_adjust_volume,
     }
     split_events = {}
+    if is_frozen_dataset_path(cfg.parquet_root):
+        units = frozen_units(cfg.parquet_root, cfg.split_events_file, symbols, cfg.end_date)
+        quality["price_units"] = units
+        signature["price_units"] = units
     if cfg.split_adjustment_mode == "splits_backward":
         try:
             split_events = load_split_events(cfg.split_events_file, tickers=symbols, end_date=cfg.end_date)
@@ -527,6 +532,8 @@ def convert_parquet_to_lean(
             ):
                 raise ValueError("selected minute extract hash mismatch")
             df = _prepare_frame(pd.read_parquet(io.BytesIO(payload)), cfg, symbol, year, minutes, stats)
+            if "price_units" in quality:
+                restore_units(df, quality["price_units"]["price_scale"][symbol])
         except (ValueError, OSError, TypeError, KeyError) as exc:
             unreadable.append(str(path))
             source["error"] = str(exc)

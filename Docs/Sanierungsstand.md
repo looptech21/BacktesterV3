@@ -1,5 +1,7 @@
 # Sanierung und Validierung von BacktesterV3
 
+Die [WP14-Filterstudie](WP14-Breakout-Filteranalyse.md) ergänzt die Diagnosen zur Breakout-Formation. Sie enthält einen [vorab festgelegten Versuchsplan](WP14-Versuchsplan.md), die Wiederholungsbefehle und die Grenzen der historischen Auswahl. M4 und die Freigabe für Compare bleiben offen.
+
 Fortsetzung vom 24. Dezember 2026 · [Datenprüfung, Strategievorlauf und Pilot auf festen Aktienlisten](Datenpruefung-2026-12-24.md)
 
 Stand 12. Dezember 2026 · [Umsetzungsplan](Umsetzungsplan.md) · [Regelblätter](Strategieregeln-v3.md) · [Ausgangsbefunde](Audit-2026-12-12/README.md)

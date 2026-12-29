@@ -9,6 +9,7 @@ from pathlib import Path
 import pandas as pd
 
 from backtester.analysis.sessions import regular_close_minute
+from backtester.engine.historical import restore_units
 from backtester.engine.split_adjustments import apply_backward_split_adjustments, load_split_events
 from backtester.gui.services.config_service import DATASET_PARQUET_BASE, TIMEFRAME_ORDER
 from backtester.paths import is_frozen_dataset_path
@@ -30,6 +31,7 @@ class MarketDataService:
         self._file_cache: dict[tuple[str, str | None], pd.DataFrame] = {}
 
         self._split_mode = "none"
+        self._price_scales: dict[str, float] = {}
         self._split_events_file: Path | None = None
         self._split_adjust_volume = True
         self._split_end_date: date | None = None
@@ -53,6 +55,7 @@ class MarketDataService:
         adjust_volume: bool,
         end_date: date | None,
         timezone: str = NY_TZ,
+        price_scales: dict[str, float] | None = None,
     ) -> None:
         normalized_mode = str(mode or "none")
         if normalized_mode not in {"none", "splits_backward"}:
@@ -60,6 +63,7 @@ class MarketDataService:
 
         normalized_file = Path(split_events_file) if split_events_file else None
         normalized_timezone = str(timezone or NY_TZ)
+        self._price_scales = dict(price_scales or {})
 
         if (
             normalized_mode == self._split_mode
@@ -222,6 +226,8 @@ class MarketDataService:
         frame = frame.drop_duplicates(subset=["ts"], keep="last")
 
         # The source selector can change after the run settings were loaded.
+        if is_frozen_dataset_path(root) and symbol_upper in self._price_scales:
+            restore_units(frame, self._price_scales[symbol_upper])
         if self._split_mode == "splits_backward" and is_frozen_dataset_path(root):
             self._warn("Split adjustment request ignored for frozen dataset root; bars are already split-adjusted.")
         elif self._split_mode == "splits_backward":

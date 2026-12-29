@@ -17,6 +17,14 @@ Subagents do not delegate. An analysis request leaves files unchanged.
 - `strategy-specialist` maps strategy rules to decisions and order intents.
 - `lean-engineer` handles order execution, fills, lots and fees.
 - `quant-analyst` handles metrics, ranking and sweep evaluation.
+- `momentum-trader` challenges chart patterns, missed moves and tradability.
+- `quant-research-critic` tests the evidence for an edge and looks for bias.
+
+The two strategy critics follow [the critique procedure](Docs/Strategiekritik.md).
+They may recalculate from existing data but never edit or launch backtests.
+When both are requested, send identical cases in separate assignments and
+collect both initial verdicts before sharing conclusions. The lead assistant
+documents disagreements and proposed tests. This does not grant audit approval.
 
 For an explicitly requested independent review, give `backtest-auditor`
 the claim, diff or run directory and available test output. It follows

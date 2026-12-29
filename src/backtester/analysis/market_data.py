@@ -9,9 +9,10 @@ from typing import Any
 
 import pandas as pd
 
-from backtester.analysis.minute_audit import Halt
+from backtester.analysis.minute_audit import MARKET_HALTS, Halt
 from backtester.analysis.sessions import regular_close_minute, us_equity_sessions
 from backtester.config import RunConfig, SetupsConfig
+from backtester.engine.strategies.formation import HISTORY
 
 OPEN = 570
 WINDOWS = (1, 5, 20, 30, 60)
@@ -25,7 +26,11 @@ def setup_history_sessions(setups: SetupsConfig) -> int:
     """Full lookbacks, including the close preceding the first true range."""
     lengths = [0]
     cb, ep = setups.common_breakout, setups.episodic_pivot
-    if cb.enabled:
+    if cb.enabled and cb.formation_profile != "legacy":
+        lengths.extend([HISTORY, cb.trailing_ma_days])
+    elif cb.enabled and cb.breakout_level_mode == "high_20":
+        lengths.extend([21, cb.trailing_ma_days])
+    elif cb.enabled:
         lengths.extend([cb.consolidation_max_days + max(5, cb.impulse_lookback_days), cb.trailing_ma_days])
         if cb.require_ma_alignment:
             lengths.extend(cb.ma_alignment_periods)
@@ -76,7 +81,7 @@ def session_row(
     observed = {m for first in starts if OPEN <= first <= close - step for m in range(first, first + step)}
     missing = set(range(OPEN, close)) - observed
     paused = set()
-    for halt in halts:
+    for halt in (*MARKET_HALTS, *halts):
         if halt.start.date() <= day <= halt.resume.date():
             midnight = pd.Timestamp(day, tz="America/New_York")
             begin = max(OPEN, int((halt.start.ceil("min") - midnight).total_seconds() // 60))
