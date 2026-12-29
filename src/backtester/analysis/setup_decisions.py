@@ -6,7 +6,7 @@ Builds deterministic artifacts that explain why setup candidates were taken or n
 from __future__ import annotations
 
 import math
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time
 from pathlib import Path
 from typing import Any
 
@@ -15,13 +15,14 @@ from backtester.io_utils import read_json, write_json
 SETUP_DECISIONS_FILE = "setup_decisions.json"
 SETUP_DECISION_SUMMARY_FILE = "setup_decision_summary.json"
 SCANNER_REJECTIONS_FILE = "scanner_rejections.json"
-SCHEMA_VERSION = "1.1.0"
+SCHEMA_VERSION = "1.2.0"
 
 CANDIDATE_EVENT_TYPES = {"candidate_created", "entry_submitted", "entry_rejected", "entry_warning"}
 
 _REASON_LABELS: dict[str, str] = {
     "ENTRY_BLOCKED_NO_MARGIN": "Blocked: Insufficient margin",
     "ENTRY_NOT_TRIGGERED": "Not triggered",
+    "ENTRY_OPENING_WINDOW_INCOMPLETE": "Incomplete opening range",
     "ENTRY_ALREADY_USED": "Triggered but already held, reserved or bought today",
     "ENTRY_POSITION_LIMIT": "Triggered but position limit reached",
     "ENTRY_RISK_LIMIT": "Risk or concentration limit below one share",
@@ -100,6 +101,8 @@ def _reason_group(reason_code: str) -> str:
         return "execution"
     if code == "ENTRY_NOT_TRIGGERED":
         return "trigger"
+    if code == "ENTRY_OPENING_WINDOW_INCOMPLETE":
+        return "data_quality"
     if code:
         return "other"
     return ""
@@ -250,11 +253,46 @@ def _get_or_create_candidate(
     return candidate
 
 
+def _opening_issue(day: dict[str, Any], stage: int) -> dict[str, Any] | None:
+    """Explain only missing intervals that overlap this candidate's opening range."""
+    if not day or stage <= 0:
+        return None
+    opening = day.get("opening") or {}
+    if str(stage) in opening and opening[str(stage)] is not False:
+        return None
+
+    session_open = time(9, 30)
+    deadline = session_open.hour * 60 + session_open.minute + stage
+
+    def overlaps(interval: str) -> bool:
+        try:
+            start, end = (time.fromisoformat(t) for t in interval.split("-"))
+        except (AttributeError, ValueError):
+            return False
+        return start < end and end > session_open and start.hour * 60 + start.minute < deadline
+
+    # The preflight only precomputes flags for common windows. Custom ladders
+    # can use the explicit New York intervals from the same session.
+    gaps = [g for g in (day.get("gaps") or []) if overlaps(g)]
+    halts = [h for h in (day.get("halts") or []) if overlaps(h)]
+    if not gaps and not halts and opening.get(str(stage)) is not False:
+        return None
+    return {"opening_minutes": stage, "gaps_ny": gaps, "halts_ny": halts}
+
+
 def build_setup_decision_rows(
     setup_trace: list[dict[str, Any]],
     fills: list[dict[str, Any]],
     trades: list[dict[str, Any]],
+    *,
+    preflight: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
+    coverage = {
+        (symbol, day.get("date")): day
+        for symbol, info in (preflight or {}).get("symbols", {}).items()
+        for day in info.get("days", [])
+        if day.get("phase") == "evaluation"
+    }
     candidates_by_key: dict[str, dict[str, Any]] = {}
     candidates_by_fallback: dict[str, dict[str, Any]] = {}
     scanner_rejections: list[dict[str, Any]] = []
@@ -406,6 +444,17 @@ def build_setup_decision_rows(
             reason_code = "ENTRY_SUBMITTED_UNFILLED"
             reason_message = "Submitted but no entry fill was recorded"
             evidence = {"submission_count": submission_count}
+        elif issue := _opening_issue(
+            coverage.get((candidate["symbol"], candidate["trade_day"]), {}), candidate["entry_stage"]
+        ):
+            status = "incomplete_window"
+            reason_code = "ENTRY_OPENING_WINDOW_INCOMPLETE"
+            reason_message = f"Incomplete {issue['opening_minutes']}-minute opening range"
+            if issue["gaps_ny"]:
+                reason_message += ". Missing bars (New York) " + ", ".join(issue["gaps_ny"])
+            if issue["halts_ny"]:
+                reason_message += ". Trading halt (New York) " + ", ".join(issue["halts_ny"])
+            evidence = issue
         else:
             status = "not_triggered"
             reason_code = "ENTRY_NOT_TRIGGERED"
@@ -499,7 +548,11 @@ def _build_setup_decision_artifacts(run_dir: Path) -> dict[str, Any]:
     if not isinstance(trades, list):
         trades = []
 
-    setup_decisions, setup_decision_summary, scanner_rejections = build_setup_decision_rows(setup_trace, fills, trades)
+    quality_path = run_path / "data_quality.json"
+    quality = read_json(quality_path) if quality_path.is_file() else {}
+    setup_decisions, setup_decision_summary, scanner_rejections = build_setup_decision_rows(
+        setup_trace, fills, trades, preflight=quality.get("preflight") if isinstance(quality, dict) else None
+    )
 
     return {
         "setup_decisions": setup_decisions,

@@ -402,10 +402,11 @@ def render_results_page(state: AppState, backtest_service: BacktestService) -> N
                 rejected_total = int(status_counts.get("rejected", 0))
                 submitted_unfilled_total = int(status_counts.get("submitted_unfilled", 0))
                 not_triggered_total = int(status_counts.get("not_triggered", 0))
+                incomplete_total = int(status_counts.get("incomplete_window", 0))
                 ui.label(
                     f"Candidates: {total_candidates} | Taken: {taken_total} | Rejected: {rejected_total} | "
                     f"Submitted-Unfilled: {submitted_unfilled_total} | Not Triggered: {not_triggered_total} | "
-                    f"Scanner Rejects: {len(scanner_rejections)}"
+                    f"Incomplete Opening Range: {incomplete_total} | Scanner Rejects: {len(scanner_rejections)}"
                 ).classes("text-slate-500")
 
                 if setup_decisions or scanner_rejections:
@@ -423,7 +424,9 @@ def render_results_page(state: AppState, backtest_service: BacktestService) -> N
                             if str(row.get("setup_type", "")).strip()
                         }
                     )
-                    status_options = ["ALL", "taken", "rejected", "submitted_unfilled", "not_triggered"]
+                    status_options = [
+                        "ALL", "taken", "rejected", "submitted_unfilled", "not_triggered", "incomplete_window"
+                    ]
                     reason_group_options = ["ALL"] + sorted(
                         {
                             str(row.get("final_reason_group", "")).lower()

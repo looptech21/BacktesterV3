@@ -3,7 +3,9 @@
 import argparse
 import json
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
 from datetime import date
+from itertools import combinations
 from pathlib import Path
 from uuid import uuid4
 
@@ -17,16 +19,58 @@ from backtester.engine.split_adjustments import load_split_events
 from backtester.paths import SPLIT_EVENTS_FILE
 
 if __package__:
-    from .audit_sip import FIELDS, audit_minutes, records, utc
+    from .audit_sip import FIELDS, QBTS_OPEN, audit_minutes, records, utc
     from .validate_formation_sample import reconcile, verify_marks, verify_orders
     from .validate_reference import OUTPUT, ROOT, reference_config
 else:
-    from audit_sip import FIELDS, audit_minutes, records, utc
+    from audit_sip import FIELDS, QBTS_OPEN, audit_minutes, records, utc
     from validate_formation_sample import reconcile, verify_marks, verify_orders
     from validate_reference import OUTPUT, ROOT, reference_config
 
 SYMBOLS = ["AAPL", "NVDA", "QBTS", "TSLA"]
 START, END = date(2025, 1, 1), date(2025, 7, 31)
+FACTORS = ("opening", "nvda", "other")
+NVDA_GAPS = pd.date_range("2025-03-31T13:35Z", periods=5, freq="min")
+
+
+def factor_groups(sample):
+    """Partition the reviewed timestamps before inspecting any portfolio result."""
+    keys = list(zip(sample.Symbol, sample.Beginn_UTC, strict=True))
+    opening = {("QBTS", QBTS_OPEN)}
+    nvda = {("NVDA", stamp) for stamp in NVDA_GAPS}
+    if len(set(keys)) != len(keys) or not (opening | nvda) <= set(keys):
+        raise ValueError("Missing or duplicate WP16 intervention")
+    gaps = sample[sample.Symbol.eq("NVDA") & sample.Befund.eq("Lücke")]
+    if set(gaps.Beginn_UTC) != set(NVDA_GAPS):
+        raise ValueError("Unexpected NVDA gaps")
+    return {"opening": opening, "nvda": nvda, "other": set(keys) - opening - nvda}
+
+
+def variants():
+    return {
+        "probe": (),
+        **{"_".join(combo): combo for size in (1, 2) for combo in combinations(FACTORS, size)},
+        "sip_sample": FACTORS,
+    }
+
+
+def interventions(symbol, pair, groups):
+    """Change only selected keys, including insertion of previously absent minutes."""
+    baseline, full = pair["probe"], pair["sip_sample"]
+    indices = {name: [t for s, t in keys if s == symbol] for name, keys in groups.items()}
+    if not baseline.index.isin(full.index).all():
+        raise ValueError("SIP sample dropped original minutes")
+    for name, factors in variants().items():
+        times = [t for key in factors for t in indices[key]]
+        patch = full.loc[times]
+        frame = pd.concat([baseline.loc[~baseline.index.isin(times)], patch]).sort_index()
+        if name == "sip_sample":
+            if not frame.equals(full):
+                raise ValueError("Unreviewed SIP change")
+            # Concatenation can upcast microsecond timestamps to nanoseconds.
+            # Preserve the original endpoint, including its Parquet representation.
+            frame = full
+        yield name, frame
 
 
 def paired_bars(raw, grid, sample, sip, halts):
@@ -121,8 +165,49 @@ def simulate(root, case, feed, digests, days):
 
 
 def difference(first, second, keys):
-    a, b = (Counter(tuple(row.get(k) for k in keys) for row in records) for records in (first, second))
+    a, b = (Counter(tuple(row[k] for k in keys) for row in records) for records in (first, second))
     return dict(fields=keys, probe_only=list((a - b).elements()), sip_only=list((b - a).elements()))
+
+
+def compare(first, second):
+    (base, a1, d1), (test, a2, d2) = first, second
+    signals = ["symbol", "role", "signal_ts_utc", "exit_reason"]
+
+    def rejections(decisions):
+        for decision in decisions:
+            for event in decision["rejection_events"]:
+                yield {"candidate_key": decision["candidate_key"], **event}
+
+    return dict(
+        runs=[base, test],
+        delta_net=test["net"] - base["net"],
+        decisions=difference(d1, d2, ["symbol", "trade_day", "entry_stage", "status", "final_reason_code"]),
+        rejections=difference(rejections(d1), rejections(d2), ["candidate_key", "event_ts_utc", "reason_code"]),
+        signals=difference(a1, a2, signals),
+        initial_stops=difference(
+            (f for f in a1 if f["role"] == "entry"),
+            (f for f in a2 if f["role"] == "entry"),
+            ["setup_lot_id", "stop_price"],
+        ),
+        stops=difference(a1, a2, signals + ["stop_price"]),
+        fills=difference(a1, a2, signals + ["fill_ts_utc", "fill_quantity", "fill_price", "fee"]),
+    )
+
+
+def contrasts(results):
+    """Compare each factor off/on while holding the other two fixed in all four settings."""
+    by_group = {frozenset(factors): name for name, factors in variants().items()}
+    for group, before in by_group.items():
+        for factor in FACTORS:
+            if factor not in group:
+                after = by_group[group | {factor}]
+                yield dict(factor=factor, before=before, after=after, **compare(results[before], results[after]))
+
+
+def simulate_feed(task):
+    root, feed, digests, days = task
+    # One process owns this feed's cache. Never replace a ZIP while LEAN reads it.
+    return {case: simulate(root, case, feed, digests, days) for case in ("breakout", "pivot")}
 
 
 def main():
@@ -130,6 +215,8 @@ def main():
     parser.add_argument("minutes", type=Path)
     parser.add_argument("cache", type=Path)
     parser.add_argument("halts", type=Path)
+    parser.add_argument("--isolate", action="store_true", help="Run all eight combinations of three WP16 changes")
+    parser.add_argument("--jobs", type=int, default=1, choices=range(1, 9))
     a = parser.parse_args()
     hashes = {str(p): sha256_file(p) for p in (a.minutes, a.cache, a.halts, SPLIT_EVENTS_FILE)}
     sample = pd.read_csv(a.minutes, sep=";", decimal=",", encoding="utf-8-sig")
@@ -152,36 +239,42 @@ def main():
     raw, inputs = read_selected_minutes(SYMBOLS, START, END)
     root = OUTPUT / "sip-sensitivity" / uuid4().hex
     print(root, flush=True)
-    digests = {"probe": {}, "sip_sample": {}}
+    groups = factor_groups(sample) if a.isolate else None
+    digests = {}
     for symbol in SYMBOLS:
         bars = indexed_bars(raw[raw.symbol.eq(symbol)], symbol)
         sip = {ts: [r[k] for k in "ohlcv"] for s, ts, r in records(pages, "bars") if s == symbol}
-        for name, frame in paired_bars(bars, grid, sample[sample.Symbol.eq(symbol)], sip, halts[symbol]).items():
+        pair = paired_bars(bars, grid, sample[sample.Symbol.eq(symbol)], sip, halts[symbol])
+        for name, frame in interventions(symbol, pair, groups) if groups else pair.items():
             path = root / name / "bars/1m" / f"symbol={symbol}" / "year=2025.parquet"
             path.parent.mkdir(parents=True, exist_ok=False)
             frame.rename_axis("ts_utc").reset_index().assign(symbol=symbol).to_parquet(path, index=False)
-            digests[name][symbol] = sha256_file(path)
+            digests.setdefault(name, {})[symbol] = sha256_file(path)
     if any(sha256_file(Path(p)) != h for p, h in hashes.items()):
         raise ValueError("Input changed during preparation")
     report = dict(scope="diagnostic_only", sources=hashes, months=inputs, feeds=digests, cases={})
+    if groups:
+        report["interventions"] = {name: [(s, t.isoformat()) for s, t in sorted(keys)] for name, keys in groups.items()}
+        report["variants"] = variants()
+    report["script_sha256"] = sha256_file(Path(__file__))
     (root / "inputs.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    tasks = [(root, name, d, days) for name, d in digests.items()]
+    if a.jobs == 1:
+        runs = list(map(simulate_feed, tasks))
+    else:
+        with ProcessPoolExecutor(max_workers=a.jobs) as pool:
+            runs = list(pool.map(simulate_feed, tasks))
     revisions = set()
     for case in ("breakout", "pivot"):
-        results = [simulate(root, case, name, d, days) for name, d in digests.items()]
-        for summary, _, _ in results:
+        results = {name: run[case] for name, run in zip(digests, runs, strict=True)}
+        for summary, _, _ in results.values():
             evidence = summary["evidence"]
             revisions.add((evidence["revision"], evidence["source_sha256"], evidence["image"]))
             if len(revisions) != 1 or not evidence["image"]:
                 raise ValueError("Different or missing execution evidence")
-        (_, a1, d1), (_, a2, d2) = results
-        signals = ["symbol", "role", "signal_ts_utc", "exit_reason"]
-        report["cases"][case] = dict(
-            runs=[x[0] for x in results],
-            decisions=difference(d1, d2, ["symbol", "trade_day", "entry_stage", "status", "final_reason_code"]),
-            signals=difference(a1, a2, signals),
-            stops=difference(a1, a2, signals + ["stop_price"]),
-            fills=difference(a1, a2, signals + ["fill_ts_utc", "fill_quantity", "fill_price", "fee"]),
-        )
+        report["cases"][case] = compare(results["probe"], results["sip_sample"])
+        if groups:
+            report["cases"][case]["contrasts"] = list(contrasts(results))
     (root / "comparison.json").write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
     print(root / "comparison.json")
 
